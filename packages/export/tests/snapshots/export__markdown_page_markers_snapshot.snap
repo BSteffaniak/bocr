@@ -1,0 +1,31 @@
+---
+source: packages/export/tests/export.rs
+expression: "to_text(&sample(), TextFormat::Markdown, true)"
+---
+# The \<Lighthouse\> & Co
+
+_by A. "Quoted" Writer_
+
+<!-- p. v -->
+
+For my mother.
+
+<!-- p. 1 -->
+
+## Chapter 1: The \*Keeper\*
+
+Mr. Abernathy kept the light. He was a well-known \<figure\> & more.
+
+“No.”
+
+---
+
+The storm came in November. <!-- p. 2 --> Waves broke over the rock.
+
+> [page 4 missing]
+
+## Chapter 2
+
+1914\. It was calm.
+
+> [page 6 omitted]

@@ -1,0 +1,40 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "UniFFI bindings for the bocr mobile apps"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "android", "ffi"]
+license     = { workspace = true }
+name        = "bocr_mobile_ffi"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bocr_capture         = { workspace = true }
+bocr_library         = { workspace = true }
+bocr_library_models  = { workspace = true }
+bocr_mobile_core     = { workspace = true }
+bocr_ocr_models      = { workspace = true }
+bocr_ordering_models = { workspace = true }
+bocr_text_models     = { workspace = true }
+bocr_tts             = { workspace = true }
+bocr_vision_models   = { workspace = true }
+log                  = { workspace = true }
+thiserror            = { workspace = true }
+uniffi               = { workspace = true, features = ["cli"] }
+
+[features]
+default = []
+fail-on-warnings = [
+    "bocr_capture/fail-on-warnings",
+    "bocr_library/fail-on-warnings",
+    "bocr_mobile_core/fail-on-warnings",
+    "bocr_tts/fail-on-warnings",
+]
+# On-device neural voices (sherpa-onnx); ship libsherpa-onnx-c-api.so and
+# libonnxruntime.so in jniLibs when enabled.
+neural-tts = ["bocr_tts/neural-tts"]

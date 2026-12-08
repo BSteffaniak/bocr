@@ -1,0 +1,169 @@
+//! Per-page completeness: how much of each page's text the captures cover.
+
+use std::collections::BTreeMap;
+
+use bocr_ordering_models::{MissingKind, OrderedBook, PageKey, PageSlot, Slot};
+
+use crate::text::ratio;
+
+/// Fewest pages with text needed to estimate a book's typical page; with
+/// fewer, [`completeness`] returns no estimates.
+pub const COMPLETENESS_MIN_PAGES: usize = 5;
+
+/// Share of a typical page's lines a chapter opener has (openers start
+/// lower on the page).
+pub const OPENER_SHARE: f32 = 0.5;
+
+/// Estimates at or above this are reported as 1 (OCR and layout jitter).
+pub const COMPLETE_ENOUGH: f32 = 0.9;
+
+/// Estimated coverage of one page's text by its captures.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Completeness {
+    /// The page.
+    pub key: PageKey,
+    /// Estimated fraction of the page's text captured, 0-1:
+    /// `vertical * horizontal`. E.g. 0.6 for a page captured only down to
+    /// 60% of its height. Values ≥ [`COMPLETE_ENOUGH`] are reported as 1.
+    pub fraction: f32,
+    /// Fused lines relative to the book's typical full page (75th percentile
+    /// of line counts), 0-1. Legitimately short pages count as complete: a
+    /// chapter opener (starts with a short heading line) is compared with
+    /// [`OPENER_SHARE`] of a page, and a chapter's last page (its last line
+    /// ends a sentence and the next page starts with a heading or nothing
+    /// follows, or it ends a paragraph and a likely blank gap follows) is 1.
+    pub vertical: f32,
+    /// The page's typical line length (75th percentile of fused line lengths,
+    /// so paragraph ends do not count) relative to the book's typical line
+    /// length (median over pages), 0-1. Low when every line was cut at the
+    /// left or right page edge.
+    pub horizontal: f32,
+}
+
+/// Number of characters of a line.
+fn chars(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// The `q`-quantile (0-1) of sorted `values` (nearest rank).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)] // Indices of small vectors.
+fn quantile(sorted: &[usize], q: f32) -> usize {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let index = ((sorted.len() - 1) as f32 * q).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
+}
+
+/// 75th percentile of a page's line lengths in characters.
+fn typical_line(page: &PageSlot) -> usize {
+    let mut lengths: Vec<usize> = page.lines.iter().map(|line| chars(&line.text)).collect();
+    lengths.sort_unstable();
+    quantile(&lengths, 0.75)
+}
+
+/// Whether `text` reads like a heading: at most four words, shorter than
+/// half a typical line, not ending a clause or sentence.
+fn is_heading(text: &str, line_length: usize) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && trimmed.split_whitespace().count() <= 4
+        && chars(trimmed) * 2 < line_length
+        && !trimmed.ends_with(['.', ',', ';', ':', '-'])
+}
+
+/// Whether `text` ends a sentence and (being shorter than a typical line) a
+/// paragraph.
+fn ends_paragraph(text: &str, line_length: usize) -> bool {
+    let trimmed = text.trim_end_matches(['"', '\'', '”', '’', ')']);
+    trimmed.ends_with(['.', '!', '?']) && chars(text) * 100 < line_length * 85
+}
+
+/// Estimates how completely each captured page's text was captured, from
+/// the solved book alone (see [`Completeness`] for the measures).
+///
+/// Use it to tell the user "p. 57: about 60% captured, show the rest".
+/// Pages without any text (blank or illustration captures) have no entry,
+/// and neither has any page when the book has fewer than
+/// [`COMPLETENESS_MIN_PAGES`] pages with text (no typical page to compare
+/// with): absent means unknown.
+#[must_use]
+pub fn completeness(book: &OrderedBook) -> BTreeMap<PageKey, Completeness> {
+    let pages: Vec<&PageSlot> = book.pages().filter(|page| !page.lines.is_empty()).collect();
+    if pages.len() < COMPLETENESS_MIN_PAGES {
+        return BTreeMap::new();
+    }
+    let mut page_lines: Vec<usize> = pages.iter().map(|page| typical_line(page)).collect();
+    page_lines.sort_unstable();
+    let line_length = quantile(&page_lines, 0.5).max(1);
+    let mut counts: Vec<usize> = pages
+        .iter()
+        .filter(|page| !is_heading(&page.lines[0].text, line_length))
+        .map(|page| page.lines.len())
+        .collect();
+    counts.sort_unstable();
+    let full = quantile(&counts, 0.75).max(1);
+
+    // What follows each page in reading order: the next page's first line,
+    // or whether a likely blank gap (or nothing) follows.
+    let mut out = BTreeMap::new();
+    for (index, slot) in book.slots.iter().enumerate() {
+        let Slot::Page(page) = slot else { continue };
+        let (Some(first), Some(last)) = (page.lines.first(), page.lines.last()) else {
+            continue;
+        };
+        let opener = is_heading(&first.text, line_length);
+        // A chapter's (or the book's) last page: it ends a sentence and the
+        // next page opens a chapter (or there is none), or it ends a
+        // paragraph and a likely blank page follows.
+        let ends_sentence = last
+            .text
+            .trim_end_matches(['"', '\'', '”', '’', ')'])
+            .ends_with(['.', '!', '?']);
+        let chapter_end = ends_sentence
+            && match book.slots.get(index + 1) {
+                Some(Slot::Page(next)) => next
+                    .lines
+                    .first()
+                    .is_some_and(|line| is_heading(&line.text, line_length)),
+                Some(Slot::Missing { kind, .. }) => {
+                    *kind == MissingKind::LikelyBlank && ends_paragraph(&last.text, line_length)
+                }
+                None => true,
+            };
+        let expected = if opener {
+            OPENER_SHARE * ratio(full, 1)
+        } else {
+            ratio(full, 1)
+        };
+        let vertical = if chapter_end {
+            1.0
+        } else {
+            snap(ratio(page.lines.len(), 1) / expected)
+        };
+        let horizontal = snap(ratio(typical_line(page), line_length));
+        out.insert(
+            page.key,
+            Completeness {
+                key: page.key,
+                fraction: snap(vertical * horizontal),
+                vertical,
+                horizontal,
+            },
+        );
+    }
+    out
+}
+
+/// Clamps to 0-1, reporting values ≥ [`COMPLETE_ENOUGH`] as 1.
+fn snap(value: f32) -> f32 {
+    if value >= COMPLETE_ENOUGH {
+        1.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}

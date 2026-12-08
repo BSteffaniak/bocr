@@ -1,0 +1,147 @@
+name: Android
+
+# The Android app (apps/android) over the Rust mobile core, built and tested in the
+# same `nix develop .#android` shell developers use (scripts/android.sh enters it).
+#
+# Pushes build the signed phone APK and upload it as an artifact, so a broken key or
+# signing setup shows up here before a release needs it. Pull requests have no secrets
+# and stop at an unsigned build of the same thing.
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - ".github/workflows/android.yml"
+      - "apps/android/**"
+      - "packages/**"
+      - "scripts/android.sh"
+      - "flake.nix"
+      - "flake.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "!**/*.md"
+  pull_request:
+    paths:
+      - ".github/workflows/android.yml"
+      - "apps/android/**"
+      - "packages/**"
+      - "scripts/android.sh"
+      - "flake.nix"
+      - "flake.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "!**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  app:
+    name: Build and test the Android app
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: bocr
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: bocr
+          # The signed build's version code counts commits.
+          fetch-depth: 0
+
+      # Tesseract crates come from bcode (a path dependency at ../wt-bcode) until they are
+      # consumed by git rev.
+      - uses: actions/checkout@v7
+        with:
+          repository: BSteffaniak/bcode
+          ref: android-tesseract
+          path: wt-bcode/android-tesseract
+
+      # The SDK, NDK, emulator and Rust toolchain together take more room than the
+      # runner leaves free.
+      - name: Free disk space
+        working-directory: .
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # Hardware acceleration for the emulator.
+      - name: Enable KVM
+        working-directory: .
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Lint the mobile core for Android
+        run: |
+          nix develop .#android --command cargo ndk -t arm64-v8a -P 29 clippy \
+            -p bocr_mobile_ffi -p bocr_mobile_core -- -D warnings
+
+      - name: JVM unit tests
+        run: scripts/android.sh unit-test
+
+      - name: Start the emulator
+        run: scripts/android.sh start
+
+      - name: Install the app
+        run: scripts/android.sh install
+
+      - name: Instrumented tests
+        run: scripts/android.sh test
+
+      - name: Write the signing key
+        if: github.event_name != 'pull_request'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.BOCR_ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "BOCR_ANDROID_KEYSTORE_BASE64 is not set" >&2; exit 1; }
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: A signed phone build (arm64, optimized core)
+        if: github.event_name != 'pull_request'
+        env:
+          BOCR_ANDROID_KEYSTORE: ${{ runner.temp }}/release.jks
+          BOCR_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.BOCR_ANDROID_KEYSTORE_PASSWORD }}
+        run: scripts/android.sh release-apk dist
+
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: An unsigned phone build (arm64, optimized core)
+        if: github.event_name == 'pull_request'
+        run: |
+          scripts/android.sh gradle -Pbocr.android.abis=arm64-v8a generateUniffiKotlinBindings :app:assembleRelease
+          ls -la apps/android/app/build/outputs/apk/release/
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: bocr-android-${{ github.ref_name }}
+          path: bocr/dist/bocr-android-*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: The app's log, on failure
+        if: failure()
+        run: scripts/android.sh logcat --all 2>/dev/null | tail -300 || true
+
+      - name: Stop the emulator
+        if: always()
+        run: scripts/android.sh stop || true

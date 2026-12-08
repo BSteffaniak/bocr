@@ -1,0 +1,26 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "Page-to-book text reconstruction for bocr"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_text"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bocr_lexicon = { workspace = true }
+bocr_ocr_models = { workspace = true }
+bocr_ordering_models = { workspace = true }
+bocr_text_models = { workspace = true }
+log = { workspace = true }
+unicode-segmentation = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = ["bocr_lexicon/fail-on-warnings", "bocr_ocr_models/fail-on-warnings", "bocr_ordering_models/fail-on-warnings", "bocr_text_models/fail-on-warnings"]

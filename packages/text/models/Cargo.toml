@@ -1,0 +1,19 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "Reconstructed book text types for bocr"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_text_models"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bocr_ordering_models = { workspace = true }
+serde = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = ["bocr_ordering_models/fail-on-warnings"]

@@ -1,0 +1,11 @@
+target/
+dist/
+.direnv
+.env
+.env*.local
+*.db
+*.bak
+.claude/
+# Recorded scan sessions of real (copyrighted) books stay local.
+fixtures/recorded/
+fixtures/synthetic/out/

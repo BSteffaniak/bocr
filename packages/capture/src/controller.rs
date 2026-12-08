@@ -1,0 +1,868 @@
+//! The capture decision state machine: from analysis frames to "take a still now".
+//!
+//! Pure and single-threaded: the caller feeds frames and results; time comes
+//! from frame timestamps, so behaviour is deterministic in tests.
+//!
+//! The rules, in the order a user meets them:
+//!
+//! * **Steady**: the camera displacement between frames stays within a hand
+//!   tremor and the scene does not change, for `settle_ms`. Page detection
+//!   (one page or a spread, exact outline) is not part of steadiness, so
+//!   detection flicker never restarts the wait.
+//! * **Sharpest frame**: once steady, wait for a frame whose sharpness is near
+//!   the best seen while steady (autofocus settling), or give up waiting
+//!   after a while.
+//! * **New view**: capture when nothing was captured yet, or since the last
+//!   still the camera moved away (net displacement) or the scene changed (a
+//!   page turned). Holding still over a view
+//!   whose result was partial or poor re-shoots it a few times.
+//! * Only [`CaptureHint::blocks_capture`] hints (motion, darkness) prevent a
+//!   capture; the others are shown as tips. Partial, glary or partly covered
+//!   shots still add text and are stitched with other shots of the page.
+
+use std::collections::BTreeMap;
+
+use bocr_ocr_models::QualityGrade;
+use bocr_vision_models::{CaptureHint, FrameAnalysis, PageSide, Quad, RegionAnalysis};
+
+/// Tunables for capture triggering.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptureConfig {
+    /// The view must stay steady (and capturable) this long before a still is
+    /// requested.
+    pub settle_ms: u64,
+    /// Max camera displacement between consecutive frames (frame pixels) of a
+    /// steady frame.
+    pub steady_shift_px: f32,
+    /// Max scene change between consecutive frames (mean absolute luminance
+    /// difference after compensating the displacement, 0-255) of a steady
+    /// frame.
+    pub steady_change: f32,
+    /// Net camera displacement since the last still, as a fraction of the
+    /// frame width, at which the view counts as new.
+    pub moved_fraction: f32,
+    /// Scene change summed over changing frames since the last still at which
+    /// the view counts as new (a page turned under a fixed camera).
+    pub moved_change: f32,
+    /// Min dHash distance of a region from the last captured view at which the
+    /// view counts as new even without motion (a page turned under a fixed
+    /// camera between frames).
+    pub new_view_hamming: u32,
+    /// A steady frame is sharp enough once its sharpness reaches this fraction
+    /// of the best seen while steady.
+    pub peak_fraction: f32,
+    /// After steady this long, capture even if the sharpness never peaks again.
+    pub max_focus_wait_ms: u64,
+    /// Holding still over a view whose result was partial or poor re-shoots it
+    /// after this long.
+    pub retry_ms: u64,
+    /// Re-shoots of one view without moving.
+    pub max_retries: u32,
+    /// How long a still may stay unanswered before it is considered lost.
+    pub still_timeout_ms: u64,
+    /// Max stills being processed before new captures are held back.
+    pub max_pending_stills: usize,
+    /// Min fraction of a region covered by text before it is worth capturing
+    /// (blank walls, desks and empty pages are never captured automatically).
+    pub min_text_density: f32,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            settle_ms: 350,
+            steady_shift_px: 4.0,
+            steady_change: 12.0,
+            moved_fraction: 0.15,
+            moved_change: 40.0,
+            new_view_hamming: 20,
+            peak_fraction: 0.8,
+            max_focus_wait_ms: 1_200,
+            retry_ms: 3_000,
+            max_retries: 2,
+            still_timeout_ms: 8_000,
+            max_pending_stills: 2,
+            min_text_density: 0.03,
+        }
+    }
+}
+
+/// Overlay state of a region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegionState {
+    /// Found, waiting to steady (or for text to appear).
+    Settling,
+    /// Steady; a still is (being) requested.
+    Ready,
+    /// A still of this view is being processed.
+    Processing,
+    /// This view was captured and its page looks complete: move on.
+    Accepted {
+        /// Page label, if read.
+        label: Option<String>,
+    },
+    /// This view was captured but its page is still incomplete or poorly
+    /// read: show the rest of it (another angle, closer, the cut-off part).
+    Partial {
+        /// Page label, if read.
+        label: Option<String>,
+    },
+    /// Not capturable right now.
+    Rejected(CaptureHint),
+}
+
+/// Per-region feedback for the overlay.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionFeedback {
+    /// Which page.
+    pub side: PageSide,
+    /// Outline (normalized).
+    pub quad: Quad,
+    /// State.
+    pub state: RegionState,
+    /// Advice that does not block capture (glare, cut off, small text, a
+    /// finger in the way), most important first.
+    pub tip: Option<CaptureHint>,
+}
+
+/// A request to take a full-resolution still.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptureRequest {
+    /// Id to submit the still with.
+    pub trigger_id: u64,
+    /// Regions to cut out of the still (normalized; still and frame share the
+    /// same field of view).
+    pub regions: Vec<(PageSide, Quad)>,
+    /// Whether the user asked for it (bypasses stability checks).
+    pub manual: bool,
+}
+
+/// What to show and do for one frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameDecision {
+    /// Overlay regions.
+    pub regions: Vec<RegionFeedback>,
+    /// Take a still now, if set.
+    pub capture: Option<CaptureRequest>,
+    /// Whether the frame is a two-page spread.
+    pub is_spread: bool,
+    /// Whether the view is steady (motion below the steady threshold).
+    pub steady: bool,
+}
+
+/// Outcome of one page of a still.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PageResult {
+    label: Option<String>,
+    complete: bool,
+}
+
+/// The most recent still and what came of it.
+#[derive(Clone, Debug, PartialEq)]
+struct LastCapture {
+    trigger_id: u64,
+    at_ms: u64,
+    fingerprints: Vec<u64>,
+    results: BTreeMap<PageSide, PageResult>,
+    retries: u32,
+}
+
+/// The capture state machine for one scanning session.
+#[derive(Debug)]
+pub struct CaptureController {
+    config: CaptureConfig,
+    next_trigger: u64,
+    /// When the current steady stretch started (`None`: moving).
+    steady_since: Option<u64>,
+    /// Best sharpness seen in the current steady stretch.
+    peak_sharpness: f32,
+    /// Net displacement (x, y) since the last still, frame pixels.
+    displacement: (f32, f32),
+    /// Scene change summed over changing frames since the last still.
+    changed: f32,
+    last: Option<LastCapture>,
+    /// Pending stills: trigger id → (requested at, per-side fingerprints).
+    pending: BTreeMap<u64, (u64, Vec<(PageSide, u64)>)>,
+    manual_request: bool,
+}
+
+/// Hamming distance between two 64-bit fingerprints.
+#[must_use]
+pub const fn hamming(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+/// The most important problem that blocks capture, if any.
+fn blocking_hint(region: &RegionAnalysis) -> Option<CaptureHint> {
+    region
+        .hints
+        .iter()
+        .copied()
+        .filter(|hint| hint.blocks_capture())
+        .min()
+}
+
+/// The most important advisory hint.
+fn tip(region: &RegionAnalysis) -> Option<CaptureHint> {
+    region
+        .hints
+        .iter()
+        .copied()
+        .filter(|hint| !hint.blocks_capture())
+        .min()
+}
+
+impl CaptureController {
+    /// Creates a controller.
+    #[must_use]
+    pub const fn new(config: CaptureConfig) -> Self {
+        Self {
+            config,
+            next_trigger: 1,
+            steady_since: None,
+            peak_sharpness: 0.0,
+            displacement: (0.0, 0.0),
+            changed: 0.0,
+            last: None,
+            pending: BTreeMap::new(),
+            manual_request: false,
+        }
+    }
+
+    /// Number of stills requested but not yet answered with [`Self::still_done`].
+    #[must_use]
+    pub fn pending_stills(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Records the outcome of one page of a requested still: its label and
+    /// whether the page (with all shots so far) looks complete. Returns the
+    /// analysis fingerprint of that region at request time.
+    pub fn region_done(
+        &mut self,
+        trigger_id: u64,
+        side: PageSide,
+        label: Option<String>,
+        grade: QualityGrade,
+        complete: bool,
+    ) -> Option<u64> {
+        let fingerprint = self
+            .pending
+            .get(&trigger_id)
+            .and_then(|(_, regions)| regions.iter().find(|(s, _)| *s == side))
+            .map(|(_, fingerprint)| *fingerprint);
+        if let Some(last) = self.last.as_mut().filter(|l| l.trigger_id == trigger_id) {
+            last.results.insert(
+                side,
+                PageResult {
+                    label,
+                    complete: complete && grade != QualityGrade::Poor,
+                },
+            );
+        }
+        fingerprint
+    }
+
+    /// Marks a still as fully handled (processed, failed or abandoned).
+    pub fn still_done(&mut self, trigger_id: u64) {
+        self.pending.remove(&trigger_id);
+    }
+
+    /// Requests a capture with the next frame regardless of stability.
+    pub const fn request_manual(&mut self) {
+        self.manual_request = true;
+    }
+
+    fn expire(&mut self, now_ms: u64) {
+        let timeout = self.config.still_timeout_ms;
+        self.pending
+            .retain(|_, (at, _)| now_ms.saturating_sub(*at) < timeout);
+    }
+
+    /// Whether the view differs from the last still's (motion or content).
+    fn moved_since_capture(&self, analysis: &FrameAnalysis) -> bool {
+        let Some(last) = &self.last else {
+            return true;
+        };
+        #[allow(clippy::cast_precision_loss)] // frame widths are small
+        let moved_px = self.config.moved_fraction * analysis.width as f32;
+        if self.displacement.0.hypot(self.displacement.1) >= moved_px
+            || self.changed >= self.config.moved_change
+        {
+            return true;
+        }
+        // Content change without (seen) motion: same page count, a page differs.
+        analysis.regions.len() == last.fingerprints.len()
+            && analysis
+                .regions
+                .iter()
+                .zip(&last.fingerprints)
+                .any(|(region, old)| {
+                    hamming(region.fingerprint, *old) > self.config.new_view_hamming
+                })
+    }
+
+    /// Updates steadiness; returns (steady, steady for ms, sharp enough).
+    fn track_steadiness(&mut self, analysis: &FrameAnalysis) -> (bool, u64, bool) {
+        let now = analysis.timestamp_ms;
+        self.displacement.0 += analysis.shift_x;
+        self.displacement.1 += analysis.shift_y;
+        if analysis.change > self.config.steady_change {
+            self.changed += analysis.change;
+        }
+        let steady = analysis.shift() <= self.config.steady_shift_px
+            && analysis.change <= self.config.steady_change;
+        if steady {
+            if self.steady_since.is_none() {
+                self.steady_since = Some(now);
+                self.peak_sharpness = 0.0;
+            }
+        } else {
+            self.steady_since = None;
+        }
+        let sharpness = analysis
+            .regions
+            .iter()
+            .filter(|region| region.metrics.text_density >= self.config.min_text_density)
+            .map(|region| region.metrics.sharpness)
+            .fold(f32::INFINITY, f32::min);
+        let sharpness = if sharpness.is_finite() {
+            sharpness
+        } else {
+            0.0
+        };
+        self.peak_sharpness = self.peak_sharpness.max(sharpness);
+        let steady_for = self
+            .steady_since
+            .map_or(0, |since| now.saturating_sub(since));
+        let sharp = sharpness >= self.config.peak_fraction * self.peak_sharpness
+            || steady_for >= self.config.max_focus_wait_ms;
+        (steady, steady_for, sharp)
+    }
+
+    /// Whether the last still of this (unmoved) view should be re-shot.
+    fn retry_due(&self, now: u64) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            !self.pending.contains_key(&last.trigger_id)
+                && !last.results.is_empty()
+                && last.results.values().any(|result| !result.complete)
+                && last.retries < self.config.max_retries
+                && now.saturating_sub(last.at_ms) >= self.config.retry_ms
+        })
+    }
+
+    /// The captured result to show for a region of the unmoved last view.
+    fn result_for(&self, side: PageSide) -> Option<&PageResult> {
+        let last = self.last.as_ref()?;
+        last.results.get(&side).or_else(|| {
+            // Detection flickered (spread vs single): one result stands for all.
+            (last.results.len() == 1)
+                .then(|| last.results.values().next())
+                .flatten()
+        })
+    }
+
+    /// Decides what to show and whether to capture for one analyzed frame.
+    pub fn on_frame(&mut self, analysis: &FrameAnalysis) -> FrameDecision {
+        let now = analysis.timestamp_ms;
+        self.expire(now);
+        let (steady, steady_for, sharp) = self.track_steadiness(analysis);
+        let moved = self.moved_since_capture(analysis);
+        let pending_view = !moved
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|last| self.pending.contains_key(&last.trigger_id));
+        let blocked = analysis
+            .regions
+            .iter()
+            .any(|region| blocking_hint(region).is_some());
+        let has_text = analysis
+            .regions
+            .iter()
+            .any(|region| region.metrics.text_density >= self.config.min_text_density);
+        let settled = steady && steady_for >= self.config.settle_ms && !blocked && has_text;
+        let retry = !moved && self.retry_due(now);
+        let wants_capture = settled && sharp && (moved || retry) && !pending_view;
+
+        let mut regions: Vec<RegionFeedback> = analysis
+            .regions
+            .iter()
+            .map(|region| {
+                let state = if pending_view {
+                    RegionState::Processing
+                } else if let Some(result) = self.result_for(region.side).filter(|_| !moved) {
+                    if result.complete {
+                        RegionState::Accepted {
+                            label: result.label.clone(),
+                        }
+                    } else {
+                        RegionState::Partial {
+                            label: result.label.clone(),
+                        }
+                    }
+                } else if let Some(hint) = blocking_hint(region) {
+                    RegionState::Rejected(hint)
+                } else if !steady {
+                    RegionState::Rejected(CaptureHint::HoldStill)
+                } else if region.metrics.text_density < self.config.min_text_density {
+                    RegionState::Settling
+                } else if wants_capture {
+                    RegionState::Ready
+                } else {
+                    RegionState::Settling
+                };
+                RegionFeedback {
+                    side: region.side,
+                    quad: region.quad,
+                    state,
+                    tip: tip(region),
+                }
+            })
+            .collect();
+
+        let manual = std::mem::take(&mut self.manual_request);
+        let can_capture = self.pending.len() < self.config.max_pending_stills;
+        let capture = if (manual || wants_capture) && can_capture {
+            Some(self.request(analysis, manual, retry && !manual))
+        } else {
+            None
+        };
+        if capture.is_some() {
+            for region in &mut regions {
+                region.state = RegionState::Processing;
+            }
+        }
+
+        FrameDecision {
+            regions,
+            capture,
+            is_spread: analysis.is_spread,
+            steady,
+        }
+    }
+
+    fn request(&mut self, analysis: &FrameAnalysis, manual: bool, retry: bool) -> CaptureRequest {
+        let trigger_id = self.next_trigger;
+        self.next_trigger += 1;
+        let now = analysis.timestamp_ms;
+        let request_regions = if analysis.regions.is_empty() {
+            vec![(PageSide::Single, Quad::FULL)]
+        } else {
+            analysis.regions.iter().map(|r| (r.side, r.quad)).collect()
+        };
+        self.pending.insert(
+            trigger_id,
+            (
+                now,
+                analysis
+                    .regions
+                    .iter()
+                    .map(|r| (r.side, r.fingerprint))
+                    .collect(),
+            ),
+        );
+        let retries = if retry {
+            self.last.as_ref().map_or(0, |last| last.retries + 1)
+        } else {
+            0
+        };
+        self.last = Some(LastCapture {
+            trigger_id,
+            at_ms: now,
+            fingerprints: analysis.regions.iter().map(|r| r.fingerprint).collect(),
+            results: BTreeMap::new(),
+            retries,
+        });
+        self.displacement = (0.0, 0.0);
+        self.changed = 0.0;
+        log::debug!("capture.trigger id={trigger_id} manual={manual} retry={retries}");
+        CaptureRequest {
+            trigger_id,
+            regions: request_regions,
+            manual,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bocr_vision_models::FrameMetrics;
+
+    fn region(side: PageSide, fingerprint: u64, hints: Vec<CaptureHint>) -> RegionAnalysis {
+        RegionAnalysis {
+            side,
+            quad: Quad::FULL,
+            metrics: FrameMetrics {
+                text_density: 0.4,
+                sharpness: 3000.0,
+                ..FrameMetrics::default()
+            },
+            fingerprint,
+            hints,
+        }
+    }
+
+    fn frame(timestamp_ms: u64, regions: Vec<RegionAnalysis>) -> FrameAnalysis {
+        FrameAnalysis {
+            timestamp_ms,
+            width: 1280,
+            height: 720,
+            is_spread: regions.len() == 2,
+            global_motion: 0.0,
+            shift_x: 0.0,
+            shift_y: 0.0,
+            change: 0.0,
+            regions,
+        }
+    }
+
+    /// The camera moving by `motion` px per frame while the view changes.
+    fn moving(mut analysis: FrameAnalysis, motion: f32) -> FrameAnalysis {
+        analysis.shift_x = motion;
+        analysis.change = motion * 2.0;
+        analysis
+    }
+
+    fn spread(timestamp_ms: u64, left: u64, right: u64) -> FrameAnalysis {
+        frame(
+            timestamp_ms,
+            vec![
+                region(PageSide::Left, left, vec![]),
+                region(PageSide::Right, right, vec![]),
+            ],
+        )
+    }
+
+    fn single(timestamp_ms: u64, fingerprint: u64) -> FrameAnalysis {
+        frame(
+            timestamp_ms,
+            vec![region(PageSide::Single, fingerprint, vec![])],
+        )
+    }
+
+    /// Feeds frames from `from` to `to` (every 66 ms); answers stills at once
+    /// with `complete`. Returns the trigger ids.
+    fn run(
+        controller: &mut CaptureController,
+        from: u64,
+        to: u64,
+        make: impl Fn(u64) -> FrameAnalysis,
+        complete: bool,
+    ) -> Vec<u64> {
+        let mut triggers = Vec::new();
+        for t in (from..to).step_by(66) {
+            let analysis = make(t);
+            if let Some(request) = controller.on_frame(&analysis).capture {
+                for (side, _) in &request.regions {
+                    controller.region_done(
+                        request.trigger_id,
+                        *side,
+                        Some("7".into()),
+                        QualityGrade::Good,
+                        complete,
+                    );
+                }
+                controller.still_done(request.trigger_id);
+                triggers.push(request.trigger_id);
+            }
+        }
+        triggers
+    }
+
+    #[test]
+    fn captures_once_after_settling() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut requests = Vec::new();
+        for t in (0..3000).step_by(66) {
+            if let Some(request) = controller.on_frame(&spread(t, 0xAAAA, 0x5555)).capture {
+                requests.push((t, request.clone()));
+                controller.region_done(
+                    request.trigger_id,
+                    PageSide::Left,
+                    None,
+                    QualityGrade::Good,
+                    true,
+                );
+                controller.region_done(
+                    request.trigger_id,
+                    PageSide::Right,
+                    None,
+                    QualityGrade::Good,
+                    true,
+                );
+                controller.still_done(request.trigger_id);
+            }
+        }
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].0 >= 350);
+        assert_eq!(requests[0].1.regions.len(), 2);
+    }
+
+    #[test]
+    fn complete_result_shows_accepted_until_the_camera_moves() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        run(&mut controller, 0, 1000, |t| single(t, 1), true);
+        let decision = controller.on_frame(&single(1066, 1));
+        assert_eq!(
+            decision.regions[0].state,
+            RegionState::Accepted {
+                label: Some("7".into())
+            }
+        );
+        // Move (page turn) and settle on the next page: captured again.
+        let moved = run(
+            &mut controller,
+            1100,
+            1500,
+            |t| moving(single(t, 2), 20.0),
+            true,
+        );
+        assert_eq!(moved, Vec::<u64>::new());
+        let next = run(&mut controller, 1500, 2500, |t| single(t, 2), true);
+        assert_eq!(next.len(), 1);
+    }
+
+    #[test]
+    fn similar_looking_pages_are_still_captured_after_a_page_turn() {
+        // Dense text pages hash alike; the motion of the turn decides.
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let first = run(&mut controller, 0, 1000, |t| single(t, 0xFFFF), true);
+        run(
+            &mut controller,
+            1000,
+            1400,
+            |t| moving(single(t, 0xFFFF), 15.0),
+            true,
+        );
+        let second = run(&mut controller, 1400, 2400, |t| single(t, 0xFFFE), true);
+        assert_eq!((first.len(), second.len()), (1, 1));
+    }
+
+    #[test]
+    fn partial_result_asks_for_more_and_reshoots_a_held_view() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let triggers = run(&mut controller, 0, 12_000, |t| single(t, 1), false);
+        // First shot, then max_retries re-shoots, each after retry_ms.
+        assert_eq!(triggers.len(), 3, "{triggers:?}");
+        let decision = controller.on_frame(&single(12_066, 1));
+        assert_eq!(
+            decision.regions[0].state,
+            RegionState::Partial {
+                label: Some("7".into())
+            }
+        );
+    }
+
+    #[test]
+    fn advisory_hints_do_not_block_and_show_as_tips() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let make = |t| {
+            frame(
+                t,
+                vec![region(
+                    PageSide::Single,
+                    3,
+                    vec![
+                        CaptureHint::ReduceGlare,
+                        CaptureHint::MoveBack,
+                        CaptureHint::Occluded,
+                    ],
+                )],
+            )
+        };
+        let decision = controller.on_frame(&make(0));
+        assert_eq!(decision.regions[0].tip, Some(CaptureHint::ReduceGlare));
+        assert_eq!(run(&mut controller, 66, 1000, make, true).len(), 1);
+    }
+
+    #[test]
+    fn blocking_hint_shows_and_never_captures() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        for t in (0..2000).step_by(66) {
+            let decision = controller.on_frame(&frame(
+                t,
+                vec![region(PageSide::Single, 1, vec![CaptureHint::TooDark])],
+            ));
+            assert!(decision.capture.is_none());
+            assert_eq!(
+                decision.regions[0].state,
+                RegionState::Rejected(CaptureHint::TooDark)
+            );
+        }
+    }
+
+    #[test]
+    fn detection_flicker_does_not_restart_settling() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let triggers = run(
+            &mut controller,
+            0,
+            700,
+            |t| {
+                if (t / 66).is_multiple_of(2) {
+                    spread(t, 1, 2)
+                } else {
+                    single(t, 3)
+                }
+            },
+            true,
+        );
+        assert_eq!(triggers.len(), 1);
+    }
+
+    #[test]
+    fn hand_tremor_counts_as_steady_and_does_not_add_up_to_a_new_view() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let tremble = |t: u64| {
+            let mut analysis = single(t, 1);
+            // ±2.5 px back and forth, as a held phone does.
+            let even = (t / 66).is_multiple_of(2);
+            analysis.shift_x = if even { 2.5 } else { -2.5 };
+            analysis.shift_y = if even { 1.0 } else { -1.0 };
+            analysis.change = 5.0;
+            analysis
+        };
+        let triggers = run(&mut controller, 0, 2500, tremble, true);
+        assert_eq!(triggers.len(), 1, "{triggers:?}");
+    }
+
+    #[test]
+    fn panning_to_another_part_of_the_page_is_a_new_view() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        run(&mut controller, 0, 1000, |t| single(t, 1), false);
+        // Slide down the page: 30 px per frame for ~10 frames, little change.
+        run(
+            &mut controller,
+            1000,
+            1660,
+            |t| {
+                let mut analysis = single(t, 1);
+                analysis.shift_y = 30.0;
+                analysis
+            },
+            false,
+        );
+        let second = run(&mut controller, 1660, 2600, |t| single(t, 1), false);
+        assert_eq!(second.len(), 1);
+    }
+
+    #[test]
+    fn motion_shows_hold_still() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let decision = controller.on_frame(&moving(single(0, 1), 20.0));
+        assert_eq!(
+            decision.regions[0].state,
+            RegionState::Rejected(CaptureHint::HoldStill)
+        );
+        assert!(!decision.steady);
+    }
+
+    #[test]
+    fn waits_for_the_sharpest_frame() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let make = |t: u64| {
+            let mut analysis = single(t, 1);
+            // Focus hunting: sharp at 200 ms, soft afterwards until 600 ms.
+            analysis.regions[0].metrics.sharpness =
+                if t == 198 || t >= 594 { 3000.0 } else { 1500.0 };
+            analysis
+        };
+        let mut first = None;
+        for t in (0..1500).step_by(66) {
+            if controller.on_frame(&make(t)).capture.is_some() {
+                first = Some(t);
+                break;
+            }
+        }
+        assert_eq!(first, Some(594));
+    }
+
+    #[test]
+    fn backpressure_holds_captures_until_stills_finish() {
+        let config = CaptureConfig {
+            max_pending_stills: 1,
+            ..CaptureConfig::default()
+        };
+        let mut controller = CaptureController::new(config);
+        let mut first = None;
+        for t in (0..1000).step_by(66) {
+            if let Some(request) = controller.on_frame(&spread(t, 1, 2)).capture {
+                first = Some(request.trigger_id);
+            }
+        }
+        let first = first.expect("first capture");
+        // Turn the page while the first still is pending: no capture.
+        for t in (1000..1300).step_by(66) {
+            assert!(
+                controller
+                    .on_frame(&moving(spread(t, 9, 9), 20.0))
+                    .capture
+                    .is_none()
+            );
+        }
+        for t in (1300..2000).step_by(66) {
+            assert!(controller.on_frame(&spread(t, 9, 9)).capture.is_none());
+        }
+        controller.still_done(first);
+        let resumed = (2000..3000)
+            .step_by(66)
+            .any(|t| controller.on_frame(&spread(t, 9, 9)).capture.is_some());
+        assert!(resumed);
+    }
+
+    #[test]
+    fn region_done_returns_the_request_fingerprint() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut trigger = None;
+        for t in (0..1000).step_by(66) {
+            if let Some(request) = controller.on_frame(&single(t, 0x1234)).capture {
+                trigger = Some(request.trigger_id);
+            }
+        }
+        let trigger = trigger.expect("capture");
+        assert_eq!(
+            controller.region_done(
+                trigger,
+                PageSide::Single,
+                Some("9".into()),
+                QualityGrade::Good,
+                true
+            ),
+            Some(0x1234)
+        );
+    }
+
+    #[test]
+    fn regions_without_text_are_never_captured() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut blank = region(PageSide::Single, 7, vec![]);
+        blank.metrics.text_density = 0.0;
+        for t in (0..2000).step_by(66) {
+            let decision = controller.on_frame(&frame(t, vec![blank.clone()]));
+            assert!(decision.capture.is_none());
+            assert_eq!(decision.regions[0].state, RegionState::Settling);
+        }
+    }
+
+    #[test]
+    fn manual_request_captures_immediately() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        controller.request_manual();
+        let decision = controller.on_frame(&frame(0, vec![]));
+        let request = decision.capture.expect("manual capture");
+        assert!(request.manual);
+        assert_eq!(request.regions, vec![(PageSide::Single, Quad::FULL)]);
+    }
+
+    #[test]
+    fn lost_stills_expire() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        controller.request_manual();
+        let _ = controller.on_frame(&frame(0, vec![]));
+        assert_eq!(controller.pending_stills(), 1);
+        let _ = controller.on_frame(&frame(9_000, vec![]));
+        assert_eq!(controller.pending_stills(), 0);
+    }
+}

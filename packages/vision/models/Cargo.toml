@@ -1,0 +1,18 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "Frame and page geometry and quality types for bocr"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_vision_models"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+serde = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []

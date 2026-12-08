@@ -1,0 +1,15 @@
+[package]
+authors     = { workspace = true }
+categories  = ["text-processing"]
+description = "Embedded English word list for bocr OCR quality checks and dehyphenation"
+edition     = { workspace = true }
+keywords    = ["bocr", "dictionary", "english"]
+license     = { workspace = true }
+name        = "bocr_lexicon"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []

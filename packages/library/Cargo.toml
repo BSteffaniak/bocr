@@ -1,0 +1,32 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "Book library persistence (switchy_database) and page image store for bocr"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_library"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bocr_library_models = { workspace = true }
+bocr_ocr_models = { workspace = true }
+bocr_ordering_models = { workspace = true }
+bocr_vision_models = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+switchy_database = { workspace = true }
+switchy_database_connection = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+
+[features]
+default          = []
+fail-on-warnings = ["bocr_library_models/fail-on-warnings", "bocr_ocr_models/fail-on-warnings", "bocr_ordering_models/fail-on-warnings", "bocr_vision_models/fail-on-warnings"]

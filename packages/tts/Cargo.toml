@@ -1,0 +1,44 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::audio"]
+description = "Text-to-speech engine abstraction and on-device neural voices for bocr"
+edition     = { workspace = true }
+keywords    = ["bocr", "tts", "speech", "books"]
+license     = { workspace = true }
+name        = "bocr_tts"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+# Exposes `DEP_SHERPA_ONNX_C_API_LIB_DIR` (the directory holding the shared
+# libraries to ship) to dependents' build scripts when `neural-tts` is on.
+links = "sherpa-onnx-c-api"
+
+[dependencies]
+bzip2     = { workspace = true }
+flate2    = { workspace = true }
+log       = { workspace = true }
+tar       = { workspace = true }
+thiserror = { workspace = true }
+zip       = { workspace = true }
+
+[build-dependencies]
+bzip2   = { workspace = true }
+reqwest = { workspace = true, optional = true }
+sha2    = { workspace = true, optional = true }
+tar     = { workspace = true }
+
+[dev-dependencies]
+hound    = { workspace = true }
+tempfile = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []
+# On-device neural voices through sherpa-onnx (downloads pinned prebuilt
+# sherpa-onnx + onnxruntime shared libraries at build time).
+neural-tts = ["dep:reqwest", "dep:sha2"]
+
+[[example]]
+name              = "say"
+required-features = ["neural-tts"]

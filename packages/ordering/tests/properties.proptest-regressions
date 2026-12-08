@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 36dfd9c4722ce0f0c6fd5e657bfd61c81eb9b10f46b7e9dcc11fb6dbcca1db6c # shrinks to book = BookSpec { roman_pages: 1, arabic_pages: 20, chapters: 1, blank_before_chapter: 0.0 }, scan = ScanSpec { spreads: false, skip: 0.1484853300941763, backtrack: 0.08814202202927705, repeat: 0.20454737695318123, noise: 0.05013151267053032, drop_lines: 0.17391363807007462, misread: 0.07159076267974789, junk: 0.0, one_side: 0.0 }, book_seed = 15560048224712850542, scan_seed = 7893995365864347550
+cc 23935491e5154fb9a13f6041aa529766ecc79c9bc52775cd6b4b6ed9ea7e7b77 # shrinks to book = BookSpec { roman_pages: 7, arabic_pages: 29, chapters: 7, blank_before_chapter: 0.32325206984058563 }, scan = ScanSpec { spreads: false, skip: 0.2429842275201322, backtrack: 0.2181312922229468, repeat: 0.17000561859392258, noise: 0.03978402390302252, drop_lines: 0.10462525599546635, misread: 0.07752179366956798, junk: 0.0, one_side: 0.0 }, book_seed = 13502713955214036905, scan_seed = 243691601339844375, drop = 0.0, duplicate = 0.0

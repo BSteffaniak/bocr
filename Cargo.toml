@@ -1,0 +1,114 @@
+[workspace]
+members = [
+    "packages/capture",
+    "packages/cli",
+    "packages/export",
+    "packages/lexicon",
+    "packages/library",
+    "packages/library/models",
+    "packages/mobile-core",
+    "packages/mobile-ffi",
+    "packages/ocr",
+    "packages/ocr/models",
+    "packages/ordering",
+    "packages/ordering/models",
+    "packages/text",
+    "packages/text/models",
+    "packages/tts",
+    "packages/vision",
+    "packages/vision/models",
+    "xtask",
+]
+resolver = "2"
+
+[workspace.package]
+authors    = ["Braden Steffaniak"]
+edition    = "2024"
+license    = "MPL-2.0"
+readme     = "README.md"
+repository = "https://github.com/BSteffaniak/bocr"
+version    = "0.0.1-alpha.0"
+
+[workspace.metadata.cargo-machete]
+ignored = ["log"]
+
+[workspace.dependencies]
+bocr_capture         = { version = "0.0.1-alpha.0", default-features = false, path = "packages/capture" }
+bocr_export          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/export" }
+bocr_lexicon         = { version = "0.0.1-alpha.0", default-features = false, path = "packages/lexicon" }
+bocr_library         = { version = "0.0.1-alpha.0", default-features = false, path = "packages/library" }
+bocr_library_models  = { version = "0.0.1-alpha.0", default-features = false, path = "packages/library/models" }
+bocr_mobile_core     = { version = "0.0.1-alpha.0", default-features = false, path = "packages/mobile-core" }
+bocr_mobile_ffi      = { version = "0.0.1-alpha.0", default-features = false, path = "packages/mobile-ffi" }
+bocr_ocr             = { version = "0.0.1-alpha.0", default-features = false, path = "packages/ocr" }
+bocr_ocr_models      = { version = "0.0.1-alpha.0", default-features = false, path = "packages/ocr/models" }
+bocr_ordering        = { version = "0.0.1-alpha.0", default-features = false, path = "packages/ordering" }
+bocr_ordering_models = { version = "0.0.1-alpha.0", default-features = false, path = "packages/ordering/models" }
+bocr_text            = { version = "0.0.1-alpha.0", default-features = false, path = "packages/text" }
+bocr_text_models     = { version = "0.0.1-alpha.0", default-features = false, path = "packages/text/models" }
+bocr_tts             = { version = "0.0.1-alpha.0", default-features = false, path = "packages/tts" }
+bocr_vision          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/vision" }
+bocr_vision_models   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/vision/models" }
+
+# Tesseract + Leptonica (static, NDK-capable). Local branch until the bcode
+# `android-tesseract` branch is pushed; then switch to
+# `{ git = "https://github.com/BSteffaniak/bcode", rev = "..." }`.
+bcode_tesseract_ocr = { version = "0.0.1-alpha.0", default-features = false, path = "../wt-bcode/android-tesseract/packages/tesseract-ocr" }
+
+ab_glyph                    = { version = "0.2.32", default-features = false, features = ["std"] }
+# bzip2 0.6 selects its pure-Rust backend (libbz2-rs-sys) only through `default`.
+bzip2                       = { version = "0.6.1", default-features = false, features = ["default"] }
+clap                        = { version = "4.6.9", default-features = false, features = ["derive", "help", "std", "usage"] }
+flate2                      = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+hound                       = { version = "3.5.1", default-features = false }
+image                       = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+imageproc                   = { version = "0.25.0", default-features = false }
+insta                       = { version = "1.49.0", default-features = false }
+jpeg-encoder                = { version = "0.7.1", default-features = false, features = ["std"] }
+log                         = { version = "0.4.35", default-features = false }
+pdf-writer                  = { version = "0.15.0", default-features = false }
+proptest                    = { version = "1.12.0", default-features = false, features = ["std"] }
+quick-xml                   = { version = "0.37.5", default-features = false }
+reqwest                     = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls", "rustls-tls-native-roots"] }
+serde                       = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
+serde_json                  = { version = "1.0.154", default-features = false, features = ["std"] }
+sha2                        = { version = "0.11.0", default-features = false }
+switchy_database            = { version = "0.5.0", default-features = false, features = ["schema", "sqlite-rusqlite"] }
+switchy_database_connection = { version = "0.5.0", default-features = false, features = ["sqlite-rusqlite"] }
+tar                         = { version = "0.4.46", default-features = false }
+tempfile                    = { version = "3.27.0", default-features = false }
+thiserror                   = { version = "2.0.21", default-features = false, features = ["std"] }
+tokio                       = { version = "1.54.1", default-features = false }
+unicode-segmentation        = { version = "1.13.3", default-features = false }
+uniffi                      = { version = "0.32.2" }
+zip                         = { version = "5.1.1", default-features = false, features = ["deflate"] }
+
+[profile.release]
+codegen-units = 1
+opt-level     = 3
+strip         = "symbols"
+
+# Android release libraries: small and fast to load. UniFFI turns panics into
+# exceptions, so keep unwinding.
+[profile.mobile]
+codegen-units = 1
+inherits      = "release"
+lto           = "fat"
+opt-level     = "s"
+
+# Image processing and OCR are unusably slow at opt-level 0.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.bocr_vision]
+opt-level = 2
+
+[patch.crates-io]
+moosicbox_assert                   = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
+moosicbox_env_utils                = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
+moosicbox_profiles                 = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
+switchy_async                      = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
+switchy_database                   = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
+switchy_database_connection        = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
+switchy_env                        = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
+switchy_time                       = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }

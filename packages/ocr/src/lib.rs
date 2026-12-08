@@ -1,0 +1,79 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+
+//! Tesseract engine pool, page-number parsing and page quality grading for bocr.
+//!
+//! * [`OcrPool`] owns lazily created, reused Tesseract engines: a dedicated fast engine for
+//!   [`OcrPool::quick_read`] (header/footer strips only, instant scan feedback) and
+//!   `workers` best-model engines for [`OcrPool::full_read`].
+//! * [`interpret`], [`parse_page_number`] and [`grade`] are pure functions over
+//!   [`PageOcr`](bocr_ocr_models::PageOcr), testable without Tesseract.
+
+use std::path::PathBuf;
+
+#[cfg(test)]
+mod fixtures;
+mod layout;
+mod number;
+mod pool;
+mod quality;
+#[cfg(feature = "testing")]
+pub mod testing;
+
+pub use layout::{
+    ISOLATION_PITCHES, MARGIN_ZONE, MAX_MARGIN_WORDS, MIN_NUMBER_CONFIDENCE,
+    NUMBER_ISOLATION_PITCHES, SHORT_ISOLATION_PITCHES, SHORT_ROW_WORDS, interpret,
+};
+pub use number::{MAX_ARABIC, MAX_ROMAN, parse_page_number};
+pub use pool::{JUNK_CONFIDENCE, OcrPool, QUICK_STRIP};
+pub use quality::{
+    ACCEPTABLE_SCORE, BLURRY_SHARPNESS, GARBLED_RATIO, GLARE_FRACTION, GOOD_SCORE,
+    LITTLE_TEXT_WORDS, LOW_CONFIDENCE, MIN_CHECKED_LEN, UNUSABLE_CONFIDENCE, grade,
+};
+
+/// Errors from OCR.
+#[derive(Debug, thiserror::Error)]
+pub enum OcrError {
+    /// Tesseract failed to create, initialize or run an engine.
+    #[error(transparent)]
+    Tesseract(#[from] bcode_tesseract_ocr::Error),
+    /// The pool configuration is invalid.
+    #[error("invalid OCR configuration: {0}")]
+    Config(String),
+    /// The image is empty, too large, or its buffer does not match its size.
+    #[error("invalid page image {width}x{height}")]
+    InvalidImage {
+        /// Image width.
+        width: u32,
+        /// Image height.
+        height: u32,
+    },
+}
+
+/// Configuration of an [`OcrPool`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OcrConfig {
+    /// Directory containing `<language>.traineddata`; `None` uses the traineddata embedded in
+    /// the binary (`eng`, `tessdata_best`, on host builds).
+    pub tessdata_dir: Option<PathBuf>,
+    /// Language of the quick margin pass. On Android `"eng_fast"` (`eng_fast.traineddata`);
+    /// default `"eng"`.
+    pub fast_language: String,
+    /// Language of the full pass; default `"eng"`.
+    pub best_language: String,
+    /// Number of full-pass engines; default `max(1, available_parallelism - 2)`.
+    pub workers: usize,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        Self {
+            tessdata_dir: None,
+            fast_language: "eng".to_string(),
+            best_language: "eng".to_string(),
+            workers: cores.saturating_sub(2).max(1),
+        }
+    }
+}

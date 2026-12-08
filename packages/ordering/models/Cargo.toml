@@ -1,0 +1,19 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "Observation, override and ordered-book types for bocr"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_ordering_models"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bocr_ocr_models = { workspace = true }
+serde = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = ["bocr_ocr_models/fail-on-warnings"]

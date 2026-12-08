@@ -1,0 +1,31 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "Page identity clustering, multi-shot fusion and page order solving for bocr"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_ordering"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bocr_lexicon         = { workspace = true }
+bocr_ocr_models      = { workspace = true }
+bocr_ordering_models = { workspace = true }
+log                  = { workspace = true }
+
+[dev-dependencies]
+bocr_ordering = { workspace = true, features = ["testing"] }
+proptest      = { workspace = true }
+
+[features]
+default = []
+fail-on-warnings = [
+    "bocr_lexicon/fail-on-warnings",
+    "bocr_ocr_models/fail-on-warnings",
+    "bocr_ordering_models/fail-on-warnings",
+]
+# Synthetic book generator and scan simulator (`bocr_ordering::testing`).
+testing = []

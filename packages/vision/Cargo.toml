@@ -1,0 +1,22 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "Live page detection, quality scoring and page image cleanup for bocr"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_vision"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_tesseract_ocr = { workspace = true, features = ["bundled-tesseract"] }
+bocr_vision_models  = { workspace = true }
+image               = { workspace = true }
+log                 = { workspace = true }
+thiserror           = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = ["bocr_vision_models/fail-on-warnings"]

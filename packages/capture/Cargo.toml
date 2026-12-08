@@ -1,0 +1,21 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "Live capture pipeline: frame intake, capture triggering and background OCR scheduling for bocr"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_capture"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bocr_ocr_models    = { workspace = true }
+bocr_vision_models = { workspace = true }
+log                = { workspace = true }
+thiserror          = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = ["bocr_ocr_models/fail-on-warnings", "bocr_vision_models/fail-on-warnings"]

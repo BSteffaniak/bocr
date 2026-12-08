@@ -1,0 +1,39 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "Platform-neutral app facade for the bocr mobile apps"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_mobile_core"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bocr_capture = { workspace = true }
+bocr_export = { workspace = true }
+bocr_library = { workspace = true }
+bocr_library_models = { workspace = true }
+bocr_ocr = { workspace = true }
+bocr_ocr_models = { workspace = true }
+bocr_ordering = { workspace = true }
+bocr_ordering_models = { workspace = true }
+bocr_text = { workspace = true }
+bocr_text_models = { workspace = true }
+bocr_tts = { workspace = true }
+bocr_vision = { workspace = true }
+bocr_vision_models = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+bocr_ocr = { workspace = true, features = ["testing"] }
+tempfile = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = ["bocr_capture/fail-on-warnings", "bocr_export/fail-on-warnings", "bocr_library/fail-on-warnings", "bocr_library_models/fail-on-warnings", "bocr_ocr/fail-on-warnings", "bocr_ocr_models/fail-on-warnings", "bocr_ordering/fail-on-warnings", "bocr_ordering_models/fail-on-warnings", "bocr_text/fail-on-warnings", "bocr_text_models/fail-on-warnings", "bocr_tts/fail-on-warnings", "bocr_vision/fail-on-warnings", "bocr_vision_models/fail-on-warnings"]

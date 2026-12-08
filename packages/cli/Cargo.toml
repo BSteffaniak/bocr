@@ -1,0 +1,25 @@
+[package]
+authors     = { workspace = true }
+categories  = ["command-line-utilities", "multimedia::images"]
+description = "Desktop CLI to run the bocr pipeline on images and inspect libraries"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_cli"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[[bin]]
+name = "bocr"
+path = "src/main.rs"
+
+[dependencies]
+bocr_mobile_core     = { workspace = true }
+bocr_ordering_models = { workspace = true }
+bocr_text_models     = { workspace = true }
+clap                 = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = ["bocr_mobile_core/fail-on-warnings"]

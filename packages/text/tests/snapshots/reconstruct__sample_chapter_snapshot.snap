@@ -1,0 +1,25 @@
+---
+source: packages/text/tests/reconstruct.rs
+expression: render(&text)
+---
+## <untitled> (page Some(1))
+P[1]
+  [1@0] THE LIGHTHOUSE by A. Writer
+## Chapter 1: The Keeper (page Some(2))
+P[2]
+  [2@21] Mr. Abernathy had kept the light on Gull Rock for thirty years, and in all that time he had never once let it go dark.
+  [2@140] He was a well-known figure in the village, though few had spoken with him.
+P[2]
+  [2@216] “Will you come down for the festival?” asked the postmaster, as he did every year.
+P[2]
+  [2@299] “No.”
+* * *
+P[2, 3]
+  [2@311] The storm came on the third night of November.
+  [3@5] Waves broke over the rock and the old lighthouse shook to its foundations.
+GAP 4 acknowledged=false
+## Chapter 2 (page Some(5))
+P[5]
+  [5@10] In the morning the sea was calm.
+P[5]
+  [5@43] It was over.

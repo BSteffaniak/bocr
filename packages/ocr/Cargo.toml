@@ -1,0 +1,29 @@
+[package]
+authors     = { workspace = true }
+categories  = ["multimedia::images"]
+description = "Tesseract engine pool, page-number parsing and page quality grading for bocr"
+edition     = { workspace = true }
+keywords    = ["bocr", "ocr", "books"]
+license     = { workspace = true }
+name        = "bocr_ocr"
+readme      = "README.md"
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+ab_glyph            = { workspace = true, optional = true }
+bcode_tesseract_ocr = { workspace = true, features = ["bundled-tesseract"] }
+bocr_lexicon        = { workspace = true }
+bocr_ocr_models     = { workspace = true }
+bocr_vision_models  = { workspace = true }
+log                 = { workspace = true }
+thiserror           = { workspace = true }
+
+[dev-dependencies]
+bocr_ocr = { workspace = true, features = ["testing"] }
+
+[features]
+default          = []
+fail-on-warnings = ["bocr_lexicon/fail-on-warnings", "bocr_ocr_models/fail-on-warnings", "bocr_vision_models/fail-on-warnings"]
+# Synthetic page rendering (embedded DejaVu Serif) for tests and fixtures.
+testing = ["dep:ab_glyph"]

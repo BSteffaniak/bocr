@@ -1,0 +1,11 @@
+[package]
+authors     = { workspace = true }
+description = "Development tasks for bocr (fixtures, evaluation)"
+edition     = { workspace = true }
+license     = { workspace = true }
+name        = "xtask"
+publish     = false
+version     = { workspace = true }
+
+[dependencies]
+clap = { workspace = true }
