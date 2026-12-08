@@ -43,7 +43,9 @@ CI reads the key from two repository secrets:
   30 days). Pull requests have no secrets and build the same APK unsigned.
 * `.github/workflows/release.yml`: pushing a tag `v<semver>` builds the signed APK and
   publishes it with its `SHA256SUMS` on a GitHub release (a `-suffix` makes it a
-  prerelease). A manual run builds the APK without publishing.
+  prerelease). `scripts/android-release-qr.sh` then puts an "Install on Android" QR code
+  at the top of the release notes: scanning it on a phone downloads that APK. A manual run
+  builds the APK without publishing.
 
 The version code is the commit count, so a later build always updates an earlier one.
 

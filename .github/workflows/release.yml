@@ -2,7 +2,8 @@ name: Release
 
 # Pushing a tag `v<version>` (e.g. `v0.1.0`, or `v0.1.0-beta.1` for a prerelease) builds
 # the signed Android APK and publishes it on a GitHub release for that tag, with its
-# SHA-256. A manual run builds the same signed APK for any ref without publishing.
+# SHA-256 and an install QR code. A manual run builds the same signed APK for any ref
+# without publishing.
 #
 # Every release is signed with the same key (repository secrets
 # BOCR_ANDROID_KEYSTORE_BASE64 and BOCR_ANDROID_KEYSTORE_PASSWORD), so each release
@@ -121,3 +122,11 @@ jobs:
           else
             gh release create "$TAG" dist/bocr-android-*.apk dist/SHA256SUMS "${flags[@]}"
           fi
+
+      # A QR code at the top of the release notes that downloads the APK on a phone.
+      - name: Add the install QR code
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: nix develop .#android --command scripts/android-release-qr.sh "$TAG"
