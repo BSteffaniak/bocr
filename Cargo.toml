@@ -50,10 +50,11 @@ bocr_tts             = { version = "0.0.1-alpha.0", default-features = false, pa
 bocr_vision          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/vision" }
 bocr_vision_models   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/vision/models" }
 
-# Tesseract + Leptonica (static, NDK-capable). Local branch until the bcode
-# `android-tesseract` branch is pushed; then switch to
-# `{ git = "https://github.com/BSteffaniak/bcode", rev = "..." }`.
-bcode_tesseract_ocr = { version = "0.0.1-alpha.0", default-features = false, path = "../wt-bcode/android-tesseract/packages/tesseract-ocr" }
+# Tesseract + Leptonica (static, NDK-capable), from bcode master pinned by rev. To work on
+# bcode alongside bocr, override it locally (not committed) in .cargo/config.toml:
+#   [patch."https://github.com/BSteffaniak/bcode"]
+#   bcode_tesseract_ocr = { path = "../bcode/packages/tesseract-ocr" }
+bcode_tesseract_ocr = { version = "0.0.1-alpha.0", default-features = false, git = "https://github.com/BSteffaniak/bcode", rev = "2e419a60de4ddb74840c5e7cd4e3e0a5e53fc591" }
 
 ab_glyph                    = { version = "0.2.32", default-features = false, features = ["std"] }
 # bzip2 0.6 selects its pure-Rust backend (libbz2-rs-sys) only through `default`.

@@ -39,11 +39,6 @@ jobs:
           # The version code counts commits, so later releases always update earlier ones.
           fetch-depth: 0
 
-      - uses: actions/checkout@v7
-        with:
-          repository: BSteffaniak/bcode
-          ref: android-tesseract
-          path: wt-bcode/android-tesseract
 
       - name: Free disk space
         working-directory: .

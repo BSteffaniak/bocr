@@ -176,6 +176,7 @@ dependencies = [
 [[package]]
 name = "bcode_tesseract_ocr"
 version = "0.0.1-alpha.0"
+source = "git+https://github.com/BSteffaniak/bcode?rev=2e419a60de4ddb74840c5e7cd4e3e0a5e53fc591#2e419a60de4ddb74840c5e7cd4e3e0a5e53fc591"
 dependencies = [
  "bcode_tesseract_sys",
  "dunce",
@@ -187,6 +188,7 @@ dependencies = [
 [[package]]
 name = "bcode_tesseract_sys"
 version = "0.0.1-alpha.0"
+source = "git+https://github.com/BSteffaniak/bcode?rev=2e419a60de4ddb74840c5e7cd4e3e0a5e53fc591#2e419a60de4ddb74840c5e7cd4e3e0a5e53fc591"
 dependencies = [
  "cmake",
  "hex",

@@ -58,13 +58,6 @@ jobs:
           # The signed build's version code counts commits.
           fetch-depth: 0
 
-      # Tesseract crates come from bcode (a path dependency at ../wt-bcode) until they are
-      # consumed by git rev.
-      - uses: actions/checkout@v7
-        with:
-          repository: BSteffaniak/bcode
-          ref: android-tesseract
-          path: wt-bcode/android-tesseract
 
       # The SDK, NDK, emulator and Rust toolchain together take more room than the
       # runner leaves free.

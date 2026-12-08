@@ -22,12 +22,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           path: bocr
-      # Tesseract crates come from bcode until they are consumed by git rev.
-      - uses: actions/checkout@v7
-        with:
-          repository: BSteffaniak/bcode
-          ref: android-tesseract
-          path: wt-bcode/android-tesseract
       - uses: cachix/install-nix-action@v31
       - name: Clippy
         working-directory: bocr

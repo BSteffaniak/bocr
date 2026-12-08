@@ -271,7 +271,7 @@ Conventions carried over from bmux and bcode:
 - `switchy_*` crates for time, fs, random and logging, so pipelines are deterministic in tests.
 - `switchy_log` with dot-namespaced events.
 - FFI types use the `*Ffi` suffix and a `MobileFfiError` mapped from core errors.
-- bcode is consumed as a **git dependency pinned to a rev** (`deny.toml` allows `github.com/BSteffaniak/bcode`). For co-development, use a documented local `[patch."https://github.com/BSteffaniak/bcode"]` pointing at `../bcode`.
+- bcode is consumed as a **git dependency pinned to a rev** (`deny.toml` allows `github.com/BSteffaniak/bcode`). For co-development, use a local, uncommitted `[patch."https://github.com/BSteffaniak/bcode"]` in `.cargo/config.toml` pointing at `../bcode` (see the comment in `Cargo.toml`).
 
 ### Build order (shipped together, built in this sequence)
 
@@ -364,5 +364,4 @@ Conventions carried over from bmux and bcode:
   - top-k page-number alternatives from OCR, instead of guessing digit confusions;
   - a chapter-opener hint;
   - an exposed label confidence.
-- **Consume bcode by git rev.** Push the bcode `android-tesseract` branch, then switch the `bcode_tesseract_ocr` dependency from the local path to a git rev.
 - **Release APK on a phone.** CI signs and publishes it (`release.yml`), and the x86_64 release build launches and reaches the Rust core on the emulator (R8 keeps JNA/UniFFI). Still to do: neural voice import and playback with the release build on a device.
