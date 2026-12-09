@@ -10,6 +10,18 @@ use crate::text::ratio;
 /// fewer, [`completeness`] returns no estimates.
 pub const COMPLETENESS_MIN_PAGES: usize = 5;
 
+/// A page whose suspect lines are at most `1 /` this of its lines reads
+/// well enough to estimate the book's typical page from.
+const READABLE_SUSPECT_SHARE: usize = 5;
+
+/// Fewest readable pages to estimate the typical page from them alone
+/// (otherwise every page with text is used).
+const COMPLETENESS_MIN_SAMPLE: usize = 3;
+
+/// Pages (not chapter openers) from which the typical page is their line
+/// counts' 75th percentile rather than their median.
+const FULL_PAGE_QUANTILE_PAGES: usize = 8;
+
 /// Share of a typical page's lines a chapter opener has (openers start
 /// lower on the page).
 pub const OPENER_SHARE: f32 = 0.5;
@@ -27,7 +39,9 @@ pub struct Completeness {
     /// 60% of its height. Values ≥ [`COMPLETE_ENOUGH`] are reported as 1.
     pub fraction: f32,
     /// Fused lines relative to the book's typical full page (75th percentile
-    /// of line counts), 0-1. Legitimately short pages count as complete: a
+    /// of line counts, the median with fewer than 8 pages; from the pages
+    /// that read well — at most a fifth of their lines suspect — when there
+    /// are at least three), 0-1. Legitimately short pages count as complete: a
     /// chapter opener (starts with a short heading line) is compared with
     /// [`OPENER_SHARE`] of a page, and a chapter's last page (its last line
     /// ends a sentence and the next page starts with a heading or nothing
@@ -97,16 +111,38 @@ pub fn completeness(book: &OrderedBook) -> BTreeMap<PageKey, Completeness> {
     if pages.len() < COMPLETENESS_MIN_PAGES {
         return BTreeMap::new();
     }
-    let mut page_lines: Vec<usize> = pages.iter().map(|page| typical_line(page)).collect();
+    // The typical page comes from pages whose text reads well: a garbled
+    // shot (curl, hand) splits lines and adds junk ones, inflating counts.
+    let readable: Vec<&PageSlot> = pages
+        .iter()
+        .copied()
+        .filter(|page| {
+            usize::try_from(page.suspect_lines).unwrap_or(usize::MAX) * READABLE_SUSPECT_SHARE
+                <= page.lines.len()
+        })
+        .collect();
+    let sample: &[&PageSlot] = if readable.len() >= COMPLETENESS_MIN_SAMPLE {
+        &readable
+    } else {
+        &pages
+    };
+    let mut page_lines: Vec<usize> = sample.iter().map(|page| typical_line(page)).collect();
     page_lines.sort_unstable();
     let line_length = quantile(&page_lines, 0.5).max(1);
-    let mut counts: Vec<usize> = pages
+    let mut counts: Vec<usize> = sample
         .iter()
         .filter(|page| !is_heading(&page.lines[0].text, line_length))
         .map(|page| page.lines.len())
         .collect();
     counts.sort_unstable();
-    let full = quantile(&counts, 0.75).max(1);
+    // With few pages one overfull page (lines split by OCR) would set the
+    // 75th percentile: use the median until there are enough.
+    let q = if counts.len() >= FULL_PAGE_QUANTILE_PAGES {
+        0.75
+    } else {
+        0.5
+    };
+    let full = quantile(&counts, q).max(1);
 
     // What follows each page in reading order: the next page's first line,
     // or whether a likely blank gap (or nothing) follows.
@@ -162,21 +198,28 @@ pub fn completeness(book: &OrderedBook) -> BTreeMap<PageKey, Completeness> {
 /// Whether a page's fused text (all its shots so far) is good enough to stop
 /// asking for the page.
 ///
-/// It is when it has lines and at most
+/// It is when it has lines, none of them still
+/// [`cut`](bocr_ordering_models::FusedLine::cut_start) at either end (a
+/// hand or the frame edge hid part of it in every shot), and at most
 /// [`bocr_lexicon::MAX_SUSPECT_LINES_DONE`] of them (and at most
 /// [`bocr_lexicon::DONE_SUSPECT_FRACTION`]) are still
 /// [`suspect`](bocr_ordering_models::FusedLine::suspect) after fusion.
 ///
 /// This judges the text only. A page is done when this holds and its
-/// [`completeness`] (when known) is at least [`COMPLETE_ENOUGH`]; otherwise
-/// the scan screen should ask to show the page again (another shot lets
-/// fusion replace the suspect lines).
+/// [`completeness`] (when known) is at least [`COMPLETE_ENOUGH`], and no
+/// text is hidden in every shot: [`crate::page_coverage`] combines all three
+/// (its `done`). Otherwise the scan screen should ask to show the page again
+/// (another shot lets fusion replace the suspect lines and fill the cut
+/// ones).
 #[must_use]
 pub fn page_text_clean(page: &PageSlot) -> bool {
     bocr_lexicon::text_is_clean(
         u32::try_from(page.lines.len()).unwrap_or(u32::MAX),
         page.suspect_lines,
-    )
+    ) && page
+        .lines
+        .iter()
+        .all(|line| !line.cut_start && !line.cut_end)
 }
 
 /// Clamps to 0-1, reporting values ≥ [`COMPLETE_ENOUGH`] as 1.

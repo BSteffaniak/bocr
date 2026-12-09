@@ -29,6 +29,9 @@ fn page(key: PageKey, label: u32, lines: &[&str]) -> Slot {
                 source_line: u32::try_from(index).unwrap(),
                 plausibility: 1.0,
                 suspect: false,
+                cut_start: false,
+                cut_end: false,
+                readings: Vec::new(),
             })
             .collect(),
         suspect_lines: 0,

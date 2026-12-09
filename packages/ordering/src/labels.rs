@@ -72,11 +72,20 @@ const CONFUSIONS: [&[u32]; 10] = [
 /// Values reachable from `value` by one confusable digit substitution.
 #[must_use]
 pub fn confusions(value: u32) -> Vec<u32> {
-    let digits: Vec<u32> = value
-        .to_string()
-        .chars()
-        .filter_map(|c| c.to_digit(10))
-        .collect();
+    // Decimal digits, most significant first (no allocation).
+    let mut buffer = [0_u32; 10];
+    let mut length = 0;
+    let mut rest = value;
+    loop {
+        buffer[length] = rest % 10;
+        length += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    buffer[..length].reverse();
+    let digits = &buffer[..length];
     let mut out = Vec::new();
     for (position, digit) in digits.iter().enumerate() {
         for &replacement in CONFUSIONS[*digit as usize] {
@@ -140,10 +149,25 @@ fn offset(label: PageLabel, delta: i64) -> Option<PageLabel> {
         })
 }
 
+/// Labels read by the page and their single-digit confusions.
+fn own_candidates(page: &Page) -> Vec<PageLabel> {
+    let mut out: Vec<PageLabel> = page.votes.keys().copied().collect();
+    for label in page.votes.keys() {
+        if label.style == NumeralStyle::Arabic {
+            out.extend(confusions(label.value).into_iter().map(PageLabel::arabic));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 struct Scorer<'a> {
     pages: &'a [Page],
     links: &'a Links,
     current: &'a [Resolved],
+    /// [`own_candidates`] per page.
+    own: &'a [Vec<PageLabel>],
     /// Labels confidently read by pages: label -> pages.
     claimed: BTreeMap<PageLabel, Vec<usize>>,
 }
@@ -151,16 +175,7 @@ struct Scorer<'a> {
 impl Scorer<'_> {
     /// Labels read by the page and their single-digit confusions.
     fn own_candidates(&self, index: usize) -> Vec<PageLabel> {
-        let page = &self.pages[index];
-        let mut out: Vec<PageLabel> = page.votes.keys().copied().collect();
-        for label in page.votes.keys() {
-            if label.style == NumeralStyle::Arabic {
-                out.extend(confusions(label.value).into_iter().map(PageLabel::arabic));
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
+        self.own[index].clone()
     }
 
     fn candidates(&self, index: usize) -> Vec<PageLabel> {
@@ -193,7 +208,6 @@ impl Scorer<'_> {
         }
         let mut labeled = 0;
         let mut nearest = u32::MAX;
-        let (mut before_values, mut after_values) = (Vec::new(), Vec::new());
         let mut supported = false;
         let (mut exact_before, mut exact_after) = (false, false);
         for neighbor in &self.links.neighbors[index] {
@@ -205,11 +219,6 @@ impl Scorer<'_> {
             }
             labeled += 1;
             nearest = nearest.min(other.value.abs_diff(label.value));
-            if neighbor.before {
-                before_values.push(other.value);
-            } else {
-                after_values.push(other.value);
-            }
             // Scanning moves forward: a page captured just before should be
             // 1-3 pages earlier, one captured just after 1-3 pages later.
             let ahead = i64::from(label.value) - i64::from(other.value);
@@ -238,9 +247,16 @@ impl Scorer<'_> {
         }
         // The neighbors before and after agree with each other (no skip in
         // between), so a label far from both is the odd one out.
-        let consistent = before_values
-            .iter()
-            .any(|b| after_values.iter().any(|a| a.abs_diff(*b) <= 6));
+        let values = |before: bool| {
+            self.links.neighbors[index]
+                .iter()
+                .filter(move |neighbor| neighbor.before == before)
+                .filter_map(|neighbor| self.current[neighbor.page].label)
+                .filter(|other| other.style == label.style)
+                .map(|other| other.value)
+        };
+        let consistent =
+            labeled >= 2 && values(true).any(|b| values(false).any(|a| a.abs_diff(b) <= 6));
         if labeled >= 2 && !supported {
             score -= if nearest > 6 && consistent {
                 OUTLIER
@@ -416,6 +432,7 @@ pub fn resolve(pages: &[Page], links: &Links) -> Vec<Resolved> {
         })
         .collect();
     let pairs = spread_pairs(pages, links);
+    let own: Vec<Vec<PageLabel>> = pages.iter().map(own_candidates).collect();
     for _ in 0..4 {
         let mut claimed: BTreeMap<PageLabel, Vec<usize>> = BTreeMap::new();
         for (index, (page, resolved)) in pages.iter().zip(&current).enumerate() {
@@ -430,6 +447,7 @@ pub fn resolve(pages: &[Page], links: &Links) -> Vec<Resolved> {
             pages,
             links,
             current: &current,
+            own: &own,
             claimed,
         };
         let mut next: Vec<Resolved> = pages

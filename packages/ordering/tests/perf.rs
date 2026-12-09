@@ -76,6 +76,37 @@ fn solves_800_partial_observations_within_budget() {
     }
 }
 
+/// Coverage of one page (live scan feedback after every shot) is cheap:
+/// every page of a book whose pages were shot with a hand on them (each
+/// with page sizes, occluded areas and cut lines to map).
+#[test]
+fn page_coverage_within_budget() {
+    let book = generate_book(&BookSpec::default(), 3);
+    let scan = simulate_scan(
+        &book,
+        &ScanSpec {
+            hands: 1.0,
+            ..ScanSpec::default()
+        },
+        4,
+    );
+    let solved = solve(&scan.observations, &[]);
+    let pages: Vec<_> = solved.pages().collect();
+    let start = Instant::now();
+    for page in &pages {
+        let coverage = bocr_ordering::page_coverage(page, &scan.observations, None);
+        assert!(page.members.contains(&coverage.reference));
+    }
+    let per_page = start.elapsed() / u32::try_from(pages.len()).unwrap();
+    println!(
+        "page_coverage: {per_page:?} per page ({} pages)",
+        pages.len()
+    );
+    if !cfg!(debug_assertions) {
+        assert!(per_page < Duration::from_millis(1), "{per_page:?}");
+    }
+}
+
 #[test]
 fn handles_1500_observations() {
     let observations = observations(1500);
@@ -89,23 +120,51 @@ fn handles_1500_observations() {
 #[ignore = "debugging aid"]
 fn stages() {
     let observations = observations(800);
-    let start = Instant::now();
-    let prints: Vec<bocr_ordering::Fingerprint> = observations
-        .iter()
-        .map(bocr_ordering::Fingerprint::new)
-        .collect();
-    println!("fingerprints: {:?}", start.elapsed());
-    let start = Instant::now();
-    let clusters = bocr_ordering::cluster(&observations, &[]);
-    println!("cluster (incl. fingerprints): {:?}", start.elapsed());
-    let start = Instant::now();
-    for members in &clusters {
-        let shots: Vec<&Observation> = members
+    let runs = 10;
+    let time = |f: &mut dyn FnMut()| {
+        let start = Instant::now();
+        for _ in 0..runs {
+            f();
+        }
+        start.elapsed() / runs
+    };
+    let fingerprints = time(&mut || {
+        let prints: Vec<bocr_ordering::Fingerprint> = observations
             .iter()
-            .map(|id| observations.iter().find(|o| o.id == *id).unwrap())
+            .map(bocr_ordering::Fingerprint::new)
             .collect();
-        let _ = bocr_ordering::fuse(&shots, shots[0].id);
+        assert!(!prints.is_empty());
+    });
+    println!("fingerprints: {fingerprints:?}");
+    let mut clusters = Vec::new();
+    let cluster = time(&mut || clusters = bocr_ordering::cluster(&observations, &[]));
+    println!("cluster (incl. fingerprints): {cluster:?}");
+    let groups: Vec<Vec<&Observation>> = clusters
+        .iter()
+        .map(|members| {
+            members
+                .iter()
+                .map(|id| observations.iter().find(|o| o.id == *id).unwrap())
+                .collect()
+        })
+        .collect();
+    let fuse = time(&mut || {
+        for shots in &groups {
+            let _ = bocr_ordering::fuse(shots, shots[0].id);
+        }
+    });
+    println!("fuse: {fuse:?}");
+    let solve = time(&mut || {
+        let _ = solve(&observations, &[]);
+    });
+    println!("solve: {solve:?}");
+}
+
+#[test]
+#[ignore = "profiling aid"]
+fn profile_solve_loop() {
+    let observations = observations(800);
+    for _ in 0..60 {
+        assert!(solve(&observations, &[]).pages().count() > 0);
     }
-    println!("fuse: {:?}", start.elapsed());
-    assert!(!prints.is_empty());
 }

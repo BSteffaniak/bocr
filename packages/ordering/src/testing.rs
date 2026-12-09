@@ -482,6 +482,12 @@ pub struct ScanSpec {
     /// no page is ever captured whole. `0.0` leaves the random stream (and
     /// so the scan) exactly as without partial shots.
     pub partial: f64,
+    /// Probability that a page is captured as 2-3 shots with a hand resting
+    /// on it, moved between shots so that together they show every word
+    /// (see [`Hand`] and [`hand_layouts`]). Hand shots carry
+    /// `page_size`, `occluded` and cut flags; checked after `partial`.
+    /// `0.0` leaves the random stream exactly as without hand shots.
+    pub hands: f64,
 }
 
 impl Default for ScanSpec {
@@ -497,6 +503,7 @@ impl Default for ScanSpec {
             junk: 0.0,
             one_side: 0.05,
             partial: 0.0,
+            hands: 0.0,
         }
     }
 }
@@ -693,12 +700,7 @@ impl Simulator<'_> {
 
     /// One noisy word: corrupted (low confidence) with probability `error`.
     fn noisy_word(&mut self, word: &str, error: f64, bad: &mut u8) -> (String, f32) {
-        if self.rng.chance(error) {
-            *bad = bad.saturating_add(1);
-            (corrupt(&mut self.rng, word), self.rng.range(20.0, 60.0))
-        } else {
-            (word.to_owned(), self.rng.range(70.0, 99.0))
-        }
+        noisy(&mut self.rng, word, error, bad)
     }
 
     /// Visible words of line `row` (`text`) through `crop`, with noise. Words
@@ -991,6 +993,37 @@ impl Simulator<'_> {
         }
     }
 
+    /// Captures `physical` as 2-3 shots with a hand on the page (one of
+    /// [`hand_layouts`]), each its own still. Pages under 6 lines are shot
+    /// whole.
+    fn capture_hands(&mut self, physical: usize, side: SpreadSide) {
+        let lines = self.book.pages[physical].lines.len();
+        if lines < 6 {
+            self.capture_page(physical, side);
+            return;
+        }
+        let layouts = hand_layouts(lines);
+        let layout = layouts[self.rng.below(layouts.len())].clone();
+        for hand in layout {
+            self.still += 1;
+            let quality = self.rng.range(0.6, 0.95);
+            let error = self.spec.noise * f64::from(1.2 - quality);
+            let framing = Framing {
+                dx: self.rng.range(-60.0, 60.0),
+                dy: self.rng.range(-60.0, 60.0),
+                scale: self.rng.range(0.85, 1.15),
+            };
+            let page = &self.book.pages[physical];
+            let mut observation = hand_shot(page, &hand, framing, Some((&mut self.rng, error)));
+            observation.side = side;
+            observation.quality_score = quality;
+            observation.grade = Self::grade(quality);
+            observation.session_id = 1;
+            self.push(observation, Some(physical));
+        }
+        self.still += 1;
+    }
+
     fn capture_junk(&mut self) {
         let quality = self.rng.range(0.2, 0.45);
         let body = (0..5)
@@ -1054,6 +1087,8 @@ impl Simulator<'_> {
             };
             if self.spec.partial > 0.0 && self.rng.chance(self.spec.partial) {
                 self.capture_partial(physical, side);
+            } else if self.spec.hands > 0.0 && self.rng.chance(self.spec.hands) {
+                self.capture_hands(physical, side);
             } else {
                 self.capture_page(physical, side);
             }
@@ -1175,6 +1210,336 @@ pub fn crop_page(
         grade: QualityGrade::Acceptable,
         occluded: Vec::new(),
         page_size: (0, 0),
+    }
+}
+
+/// A hand resting on the page, hiding rows `top..bottom` and character
+/// columns `left..right` (`usize::MAX`: to the right edge).
+///
+/// Hands come in from a page edge: from a side (`left == 0` or `right ==
+/// usize::MAX`; both: an arm across the page hides whole lines) or from the
+/// bottom (`bottom` past the last line, fingers over the middle of lines).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hand {
+    /// First hidden row.
+    pub top: usize,
+    /// Row after the last hidden row.
+    pub bottom: usize,
+    /// First hidden column.
+    pub left: usize,
+    /// Column after the last hidden column (`usize::MAX`: to the edge).
+    pub right: usize,
+}
+
+impl Hand {
+    /// Whether columns `start..end` of `row` are under the hand.
+    #[must_use]
+    pub const fn hides(&self, row: usize, start: usize, end: usize) -> bool {
+        row >= self.top && row < self.bottom && start < self.right && end > self.left
+    }
+}
+
+/// Pixel geometry of a simulated shot: page pixel `p` is at `p * scale +
+/// (dx, dy)` in the shot's page image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Framing {
+    /// Horizontal offset in pixels.
+    pub dx: f32,
+    /// Vertical offset in pixels.
+    pub dy: f32,
+    /// Scale.
+    pub scale: f32,
+}
+
+impl Default for Framing {
+    fn default() -> Self {
+        Self {
+            dx: 0.0,
+            dy: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
+/// Width of one character column in page pixels (hand shots).
+pub const HAND_CHAR_WIDTH: i32 = 20;
+
+/// Line pitch in page pixels (hand shots).
+pub const HAND_LINE_PITCH: i32 = 40;
+
+/// Left and top page margins in page pixels (hand shots).
+pub const HAND_MARGIN: (i32, i32) = (80, 100);
+
+/// Ways of shooting a page of `lines` lines (≥ 6) with a hand on it, one
+/// [`Hand`] per shot, that together show every word.
+///
+/// One side then the other; the bottom then the top on one side; an arm
+/// across the bottom lines (hiding them whole) then a hand on the top half;
+/// three shots (top left, bottom right, an arm across the last lines);
+/// fingers over the middle of the lower half (its lines read as two
+/// parts) then a hand on the top half.
+#[must_use]
+pub fn hand_layouts(lines: usize) -> Vec<Vec<Hand>> {
+    let half = lines / 2;
+    let third = lines / 3;
+    let quarter = (LINE_WIDTH * 2) / 5;
+    let left = |top, bottom, width| Hand {
+        top,
+        bottom,
+        left: 0,
+        right: width,
+    };
+    let right = |top, bottom, width| Hand {
+        top,
+        bottom,
+        left: LINE_WIDTH - width,
+        right: usize::MAX,
+    };
+    let arm = |top, bottom| Hand {
+        top,
+        bottom,
+        left: 0,
+        right: usize::MAX,
+    };
+    vec![
+        vec![left(third, lines, quarter), right(third, lines, quarter)],
+        vec![left(half, lines, quarter), left(0, half, quarter)],
+        vec![
+            right(lines - third, lines, quarter + 6),
+            right(0, third + 2, quarter),
+        ],
+        vec![arm(lines - 4, lines), left(0, half, quarter)],
+        vec![
+            left(0, half, quarter),
+            right(half - 1, lines, quarter),
+            arm(lines - 3, lines),
+        ],
+        // Fingers over the middle of the lower lines, then a hand on the
+        // top half.
+        vec![
+            Hand {
+                top: half,
+                bottom: lines,
+                left: LINE_WIDTH / 3,
+                right: LINE_WIDTH * 2 / 3,
+            },
+            left(0, half, quarter),
+        ],
+    ]
+}
+
+/// A shot of `page` with `hand` on it, framed by `framing`.
+///
+/// Words under the hand are dropped (lines entirely under it are absent);
+/// a line whose first (last) word is hidden is `cut_start` (`cut_end`); a
+/// line the hand covers the middle of is read as two lines, its left part
+/// (`cut_end`) then its right part (`cut_start`), as OCR reads them; the
+/// hand's box is `occluded`; `page_size` is the framed page; word and line
+/// boxes follow the words' character columns. With `noise = Some((rng,
+/// error))` words are corrupted like [`simulate_scan`]'s (and a word
+/// straddling the hand's edge sometimes shows as a low-confidence fragment);
+/// without, every visible word is read at confidence 90. The printed number
+/// is read when the hand leaves the footer's outer corner free, the header
+/// when it leaves the top row free. Id, sequence number and still are 0.
+#[must_use]
+#[allow(clippy::too_many_lines)] // One linear recipe, like `Simulator::shoot`.
+pub fn hand_shot(
+    page: &TruePage,
+    hand: &Hand,
+    framing: Framing,
+    mut noise: Option<(&mut Rng, f64)>,
+) -> Observation {
+    let to_pixel = |x: i32, y: i32| -> (i32, i32) {
+        (
+            framed(x, framing.scale, framing.dx),
+            framed(y, framing.scale, framing.dy),
+        )
+    };
+    let column_x =
+        |column: usize| HAND_MARGIN.0 + i32::try_from(column).unwrap_or(0) * HAND_CHAR_WIDTH;
+    let row_y = |row: usize| HAND_MARGIN.1 + i32::try_from(row).unwrap_or(0) * HAND_LINE_PITCH;
+    let mut body = Vec::new();
+    for (row, text) in page.lines.iter().enumerate() {
+        // Visible runs of words, split where the hand hides words (OCR reads
+        // the parts on either side of a hand as separate lines), with
+        // whether hidden words precede and follow each run.
+        let mut segments: Vec<(Vec<OcrWord>, bool, bool)> = Vec::new();
+        let mut current: Vec<OcrWord> = Vec::new();
+        let mut hidden_before = false;
+        let mut column = 0;
+        let mut bad = 0_u8;
+        for word in text.split(' ') {
+            let (start, end) = (column, column + word.len());
+            column = end + 1;
+            let place = |start: usize, end: usize| {
+                let (left, top) = to_pixel(column_x(start), row_y(row));
+                let (right, bottom) = to_pixel(column_x(end), row_y(row) + 30);
+                BBox {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                }
+            };
+            if !hand.hides(row, start, end) {
+                let read = match noise.as_mut() {
+                    Some((rng, error)) => noisy(rng, word, *error, &mut bad),
+                    None => (word.to_owned(), 90.0),
+                };
+                current.push(OcrWord {
+                    text: read.0,
+                    confidence: read.1,
+                    bbox: place(start, end),
+                });
+                continue;
+            }
+            // A fragment of a word straddling the hand's edge, sometimes:
+            // its visible start ends the run before the hand, its visible
+            // end starts the run after it.
+            let fragment = if start < hand.left {
+                Some((&word[..hand.left - start], start, hand.left, true))
+            } else if end > hand.right {
+                Some((&word[hand.right - start..], hand.right, end, false))
+            } else {
+                None
+            };
+            let fragment = match (fragment, noise.as_mut()) {
+                (Some((text, from, to, before)), Some((rng, _))) if text.len() >= 2 => {
+                    rng.chance(0.3).then(|| {
+                        bad = bad.saturating_add(1);
+                        (
+                            OcrWord {
+                                text: text.to_owned(),
+                                confidence: rng.range(25.0, 50.0),
+                                bbox: place(from, to),
+                            },
+                            before,
+                        )
+                    })
+                }
+                _ => None,
+            };
+            if let Some((word, true)) = &fragment {
+                current.push(word.clone());
+            }
+            if !current.is_empty() {
+                segments.push((std::mem::take(&mut current), hidden_before, true));
+            }
+            hidden_before = true;
+            if let Some((word, false)) = fragment {
+                current.push(word);
+            }
+        }
+        if !current.is_empty() {
+            segments.push((current, hidden_before, false));
+        }
+        let confidence = match noise.as_mut() {
+            Some((rng, _)) => {
+                (15.0_f32.mul_add(-f32::from(bad), 88.0) + rng.range(-5.0, 5.0)).clamp(5.0, 99.0)
+            }
+            None => 90.0,
+        };
+        for (words, cut_start, cut_end) in segments {
+            let bbox = BBox {
+                left: words.iter().map(|w| w.bbox.left).min().unwrap_or(0),
+                top: words.iter().map(|w| w.bbox.top).min().unwrap_or(0),
+                right: words.iter().map(|w| w.bbox.right).max().unwrap_or(0),
+                bottom: words.iter().map(|w| w.bbox.bottom).max().unwrap_or(0),
+            };
+            body.push(OcrLine {
+                words,
+                confidence,
+                bbox,
+                paragraph: page.paragraphs[row],
+                block: 0,
+                layout_suspect: false,
+                cut_start,
+                cut_end,
+            });
+        }
+    }
+    let lines = page.lines.len().max(PAGE_LINES);
+    let page_right = 2 * HAND_MARGIN.0 + column_x(LINE_WIDTH) - HAND_MARGIN.0;
+    let page_bottom = 2 * HAND_MARGIN.1 + row_y(lines) - HAND_MARGIN.1;
+    let (width, height) = to_pixel(page_right, page_bottom);
+    let (left, top) = to_pixel(
+        if hand.left == 0 {
+            0
+        } else {
+            column_x(hand.left)
+        },
+        if hand.top == 0 {
+            0
+        } else {
+            row_y(hand.top) - 5
+        },
+    );
+    let (right, bottom) = to_pixel(
+        if hand.right == usize::MAX {
+            page_right
+        } else {
+            column_x(hand.right)
+        },
+        if hand.bottom >= page.lines.len() {
+            page_bottom
+        } else {
+            row_y(hand.bottom) - 5
+        },
+    );
+    let occluded = vec![BBox {
+        left: left.max(0),
+        top: top.max(0),
+        right: right.min(width),
+        bottom: bottom.min(height),
+    }];
+    let outer_free = hand.bottom < page.lines.len()
+        || if page.is_left() {
+            hand.left > 0
+        } else {
+            hand.right != usize::MAX
+        };
+    Observation {
+        id: 0,
+        seq: 0,
+        session_id: 1,
+        still_id: 0,
+        side: SpreadSide::Single,
+        printed_number: (page.printed && outer_free).then(|| PrintedPageNumber {
+            label: page.label,
+            raw: page.label.to_string(),
+            confidence: 0.9,
+            position: MarginPosition::Footer,
+            horizontal: if page.is_left() {
+                HorizontalPosition::Left
+            } else {
+                HorizontalPosition::Right
+            },
+        }),
+        header_text: page.header.clone().filter(|_| hand.top > 0),
+        body,
+        quality_score: 0.8,
+        grade: QualityGrade::Good,
+        occluded,
+        page_size: (
+            u32::try_from(width).unwrap_or(0),
+            u32::try_from(height).unwrap_or(0),
+        ),
+    }
+}
+
+/// Page pixel `value` scaled and offset into a shot's image.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // Small pixel values.
+const fn framed(value: i32, scale: f32, offset: f32) -> i32 {
+    (value as f32).mul_add(scale, offset).round() as i32
+}
+
+/// One noisy word: corrupted (low confidence) with probability `error`.
+fn noisy(rng: &mut Rng, word: &str, error: f64, bad: &mut u8) -> (String, f32) {
+    if rng.chance(error) {
+        *bad = bad.saturating_add(1);
+        (corrupt(rng, word), rng.range(20.0, 60.0))
+    } else {
+        (word.to_owned(), rng.range(70.0, 99.0))
     }
 }
 

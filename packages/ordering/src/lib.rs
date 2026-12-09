@@ -13,8 +13,9 @@
 //!    union-find (see [`Fingerprint`] and [`cluster`]).
 //! 2. **Fusion**: each page's shots are aligned line by line (at any
 //!    vertical offset) and merged word by word into the union of their text
-//!    ([`fuse`]); [`completeness`] estimates how much of each page that
-//!    covers.
+//!    ([`fuse`]), joining lines hands cut on different sides;
+//!    [`completeness`] estimates how much of each page that covers and
+//!    [`page_coverage`] where on the page text is still unread.
 //! 3. **Labels**: printed page numbers are voted per page, then validated
 //!    and corrected using OCR digit confusions, spread parity, spread partners
 //!    and capture neighbors.
@@ -28,7 +29,9 @@
 
 mod completeness;
 mod continuity;
+mod coverage;
 mod fusion;
+mod geometry;
 mod identity;
 mod labels;
 mod order;
@@ -51,17 +54,20 @@ pub use completeness::{
     page_text_clean,
 };
 pub use continuity::Boundary;
+pub use coverage::{COVERAGE_COLUMNS, COVERAGE_ROWS_PER_LINE, page_coverage};
 pub use fusion::{
-    INSERT_FLOOR_CONFIDENCE, INSERT_MAX_BADNESS, INSERT_MIN_CONFIDENCE, LINE_MATCH,
-    MERGE_MIN_WORDS, PLAUSIBILITY_MARGIN, fuse,
+    ABSENT_MIN_SHOTS, CONSENSUS_MAX_BADNESS, CONSENSUS_MIN_CONFIDENCE, CONSENSUS_PLAUSIBLE_SHOTS,
+    CONSENSUS_SHOTS, FRAGMENT_MAX_WORDS, INSERT_FLOOR_CONFIDENCE, INSERT_MAX_BADNESS,
+    INSERT_MIN_CONFIDENCE, LINE_MATCH, MERGE_MIN_WORDS, PLAUSIBILITY_MARGIN, fuse,
 };
 pub use identity::{
     CONTAINMENT_MIN_J5, CONTAINMENT_STRONG_C5, Evidence, Fingerprint, J3_ROUTE_MIN_J5,
-    LABEL_VETO_CONFIDENCE, LABEL_VETO_OVERRIDE_J5, MIN_SHINGLES, OVERSIZED_FACTOR,
-    OVERSIZED_SAME_TEXT, Overlap, RUN_DIVERGE_LINES, RUN_EDGE_LINES, RUN_LINE_WORDS_PER_LINE,
-    RUN_MAX_GAP, RUN_MAX_LINE_SKIP, RUN_MIN_EDGE_WORDS, RUN_MIN_LINE_WORDS, RUN_MIN_LINES,
-    RUN_MIN_SHORT_LINE_WORDS, RUN_MIN_WORDS, SAME_LABEL_SIMILARITY, SAME_PAGE_CONTAINMENT,
-    SAME_PAGE_SIMILARITY, evidence, fingerprint_score, labels_conflict,
+    LABEL_VETO_CONFIDENCE, LABEL_VETO_OVERRIDE_J5, MIN_SHINGLES, MISREAD_LABEL_SIMILARITY,
+    MISREAD_LABEL_SIZE_RATIO, MISREAD_MAJORITY, OVERSIZED_FACTOR, OVERSIZED_SAME_TEXT, Overlap,
+    RUN_DIVERGE_LINES, RUN_EDGE_LINES, RUN_LINE_WORDS_PER_LINE, RUN_MAX_GAP, RUN_MAX_LINE_SKIP,
+    RUN_MIN_EDGE_WORDS, RUN_MIN_LINE_WORDS, RUN_MIN_LINES, RUN_MIN_SHORT_LINE_WORDS, RUN_MIN_WORDS,
+    SAME_LABEL_SIMILARITY, SAME_PAGE_CONTAINMENT, SAME_PAGE_SIMILARITY, evidence,
+    fingerprint_score, labels_conflict, text_overwhelms,
 };
 pub use labels::{ANCHOR_CONFIDENCE, confusions};
 
@@ -173,7 +179,8 @@ pub fn cluster(
     let observations = sorted_observations(observations);
     let known: BTreeSet<ObservationId> = observations.iter().map(|o| o.id).collect();
     let plan = Plan::new(overrides, &known);
-    cluster_indices(&observations, &plan)
+    let fingerprints: Vec<Fingerprint> = observations.iter().map(|o| Fingerprint::new(o)).collect();
+    cluster_indices(&observations, &fingerprints, &plan)
         .into_iter()
         .map(|members| members.into_iter().map(|i| observations[i].id).collect())
         .collect()
@@ -186,20 +193,23 @@ fn sorted_observations(observations: &[Observation]) -> Vec<&Observation> {
     sorted
 }
 
-fn cluster_indices(observations: &[&Observation], plan: &Plan) -> Vec<Vec<usize>> {
+fn cluster_indices(
+    observations: &[&Observation],
+    fingerprints: &[Fingerprint],
+    plan: &Plan,
+) -> Vec<Vec<usize>> {
     let index_of: BTreeMap<ObservationId, usize> = observations
         .iter()
         .enumerate()
         .map(|(i, o)| (o.id, i))
         .collect();
-    let fingerprints: Vec<Fingerprint> = observations.iter().map(|o| Fingerprint::new(o)).collect();
     let forced: Vec<(usize, usize)> = plan
         .merges
         .iter()
         .map(|(_, a, b)| (index_of[a], index_of[b]))
         .collect();
     let detached: BTreeSet<usize> = plan.detach.keys().map(|id| index_of[id]).collect();
-    identity::cluster(&fingerprints, &forced, &detached)
+    identity::cluster(fingerprints, &forced, &detached)
 }
 
 /// Latest override per cluster; reports conflicts when values differ.
@@ -233,7 +243,8 @@ pub fn solve(observations: &[Observation], overrides: &[OrderOverride]) -> Order
     let observations = sorted_observations(observations);
     let known: BTreeSet<ObservationId> = observations.iter().map(|o| o.id).collect();
     let mut plan = Plan::new(overrides, &known);
-    let clusters = cluster_indices(&observations, &plan);
+    let fingerprints: Vec<Fingerprint> = observations.iter().map(|o| Fingerprint::new(o)).collect();
+    let clusters = cluster_indices(&observations, &fingerprints, &plan);
 
     let mut cluster_of: BTreeMap<ObservationId, usize> = BTreeMap::new();
     for (c, members) in clusters.iter().enumerate() {
@@ -278,7 +289,11 @@ pub fn solve(observations: &[Observation], overrides: &[OrderOverride]) -> Order
                 })
                 .map_or(0, |o| o.id)
         });
-        let lines = fuse(&shots, best);
+        let hashes: Vec<&[u64]> = members
+            .iter()
+            .map(|m| fingerprints[*m].word_hashes.as_slice())
+            .collect();
+        let lines = fusion::fuse_hashed(&shots, best, &hashes);
         page_of_cluster[c] = Some(pages.len());
         pages.push(Page::new(&shots, best, lines, user_labels.get(&c).copied()));
     }
@@ -316,7 +331,13 @@ pub fn solve(observations: &[Observation], overrides: &[OrderOverride]) -> Order
         pages.len(),
         resolved.iter().filter(|r| r.is_anchor()).count()
     );
-    build_book(&pages, &resolved, &placed, &plan.acknowledged, conflicts)
+    build_book(
+        &mut pages,
+        &resolved,
+        &placed,
+        &plan.acknowledged,
+        conflicts,
+    )
 }
 
 fn apply_pins(
@@ -386,7 +407,7 @@ fn missing_kind(run: u32, flow: f32) -> MissingKind {
 }
 
 fn build_book(
-    pages: &[Page],
+    pages: &mut [Page],
     resolved: &[Resolved],
     placed: &[Placed],
     acknowledged: &BTreeSet<PageLabel>,
@@ -402,6 +423,8 @@ fn build_book(
     let mut emitted = BTreeSet::new();
     let mut issues: Vec<(u8, usize, Issue)> = Vec::new();
     for p in placed {
+        // Each page is placed once: its lines move into the slot.
+        let lines = std::mem::take(&mut pages[p.page].lines);
         let page = &pages[p.page];
         let position = slots.len();
         slots.push(Slot::Page(PageSlot {
@@ -413,9 +436,9 @@ fn build_book(
             placement: p.placement,
             confidence: p.confidence,
             grade: page.grade,
-            lines: page.lines.clone(),
-            suspect_lines: u32::try_from(page.lines.iter().filter(|line| line.suspect).count())
+            suspect_lines: u32::try_from(lines.iter().filter(|line| line.suspect).count())
                 .unwrap_or(u32::MAX),
+            lines,
         }));
         issues.extend(page_issues(page, p, position));
         let Some(label) = p.label else { continue };

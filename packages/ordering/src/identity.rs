@@ -9,7 +9,7 @@ use bocr_ordering_models::{Observation, ObservationId, SpreadSide};
 
 use crate::text::{
     LSH_ROWS, containment, edit_similarity, fuzzy_equal, intersection, jaccard, minhash, mix64,
-    normalized_words, ratio, shingles, token_keys,
+    normalized_words, ratio, shingles, token_hash, token_keys,
 };
 
 /// Pages with fewer 5-shingles than this (blank pages, illustrations, very
@@ -162,6 +162,13 @@ pub struct Fingerprint {
     pub fuzzy: Vec<u64>,
     /// Index into `words` where each body line starts, plus `words.len()`.
     pub line_starts: Vec<u32>,
+    /// Normalized hash of each body word (`OcrWord`, all lines in order; 0:
+    /// no letters or digits), as fusion keys words.
+    pub word_hashes: Vec<u64>,
+    /// Per body line: whether it is cut at its start or end (part of it hidden
+    /// by a hand or the frame edge), so its words say little about what the
+    /// line holds.
+    pub cut: Vec<bool>,
     /// Position indexes for [`Fingerprint::ordered_overlap`], built on first
     /// use (most pairs are decided without them).
     order: OnceLock<OrderIndex>,
@@ -216,20 +223,38 @@ impl Fingerprint {
     /// Computes the fingerprint of `observation`.
     #[must_use]
     pub fn new(observation: &Observation) -> Self {
-        let mut words: Vec<u64> = Vec::new();
-        let mut fuzzy: Vec<u64> = Vec::new();
+        let count: usize = observation.body.iter().map(|line| line.words.len()).sum();
+        let mut words: Vec<u64> = Vec::with_capacity(count);
+        let mut fuzzy: Vec<u64> = Vec::with_capacity(count);
+        let mut word_hashes: Vec<u64> = Vec::with_capacity(count);
         let mut line_starts: Vec<u32> = Vec::with_capacity(observation.body.len() + 1);
         line_starts.push(0);
         for line in &observation.body {
-            for token in line
-                .words
-                .iter()
-                .flat_map(|word| word.text.split_whitespace())
-            {
-                if let Some((hash, key)) = token_keys(token) {
-                    words.push(hash);
-                    fuzzy.push(key);
+            for word in &line.words {
+                let text = word.text.as_str();
+                // One token (the usual case): its hash is the word's.
+                if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_whitespace()) {
+                    let keys = token_keys(text);
+                    if let Some((hash, key)) = keys {
+                        words.push(hash);
+                        fuzzy.push(key);
+                    }
+                    word_hashes.push(keys.map_or(0, |(hash, _)| hash));
+                    continue;
                 }
+                let mut tokens = 0;
+                for token in text.split_whitespace() {
+                    if let Some((hash, key)) = token_keys(token) {
+                        words.push(hash);
+                        fuzzy.push(key);
+                    }
+                    tokens += 1;
+                }
+                word_hashes.push(if tokens == 1 && !text.is_empty() {
+                    token_hash(text.trim()).unwrap_or(0)
+                } else {
+                    token_hash(text).unwrap_or(0)
+                });
             }
             line_starts.push(u32::try_from(words.len()).unwrap_or(u32::MAX));
         }
@@ -251,6 +276,11 @@ impl Fingerprint {
             .map(|header| normalized_words(header).join(" "))
             .filter(|header| !header.is_empty());
         Self {
+            cut: observation
+                .body
+                .iter()
+                .map(|line| line.cut_start || line.cut_end)
+                .collect(),
             id: observation.id,
             seq: observation.seq,
             still_id: observation.still_id,
@@ -267,6 +297,7 @@ impl Fingerprint {
             words,
             fuzzy,
             line_starts,
+            word_hashes,
             order: OnceLock::new(),
         }
     }
@@ -479,8 +510,15 @@ fn line_fuzzy(fp: &Fingerprint, line: usize) -> &[u64] {
 
 /// Whether `line` of `first` and `other` of `second` read alike: at least half the
 /// words of the shorter one have a typo-tolerant match in the other (noisy
-/// readings of one line, as opposed to different text).
+/// readings of one line, as opposed to different text). A line cut by a hand
+/// or the frame edge on either side is no evidence of different text and
+/// counts as alike (two hand shots of a page differ exactly there).
 fn lines_alike(first: &Fingerprint, line: usize, second: &Fingerprint, other: usize) -> bool {
+    if first.cut.get(line).copied().unwrap_or(false)
+        || second.cut.get(other).copied().unwrap_or(false)
+    {
+        return true;
+    }
     let (one, two) = (line_fuzzy(first, line), line_fuzzy(second, other));
     let (shorter, longer) = if one.len() <= two.len() {
         (one, two)
@@ -582,12 +620,17 @@ fn line_words(fp: &Fingerprint, line: u32) -> &[u64] {
 
 /// Whether line `a` read from word `p` on equals line `b` read from word `s`
 /// on until either line ends, with at most one mismatch (OCR error or a word
-/// cut at a crop edge), over at least two matching words. Returns the
-/// matching words.
-fn same_tail(a: &[u64], p: usize, b: &[u64], s: usize) -> Option<u32> {
+/// cut at a crop edge) over at least two matching words, or, when `noisy`
+/// (either line is cut by a hand or the frame: read badly beside it), from
+/// [`NOISY_TAIL_MATCHES`] matching words on, at least two thirds of the
+/// words matching. Returns the matching words.
+fn same_tail(a: &[u64], p: usize, b: &[u64], s: usize, noisy: bool) -> Option<u32> {
     let length = (a.len() - p).min(b.len() - s);
     let matches = (0..length).filter(|&t| a[p + t] == b[s + t]).count();
-    let same = matches >= 2 && matches + 1 >= length && (length > 2 || matches == length);
+    let same = matches >= 2
+        && (matches + 1 >= length
+            || (noisy && matches >= NOISY_TAIL_MATCHES && 3 * matches >= 2 * length))
+        && (length > 2 || matches == length);
     same.then(|| u32::try_from(matches).unwrap_or(u32::MAX))
 }
 
@@ -618,9 +661,21 @@ fn same_lines(a: &Fingerprint, b: &Fingerprint) -> Vec<(u32, u32, u32, u8)> {
                     .take(RUN_MAX_REPEATS)
                 {
                     let other = line_words(into, other_line);
-                    if let Some(matches) =
-                        same_tail(other, usize::try_from(p).unwrap_or(usize::MAX), words, s)
-                    {
+                    let is_cut = |fp: &Fingerprint, line: u32| {
+                        usize::try_from(line)
+                            .ok()
+                            .and_then(|line| fp.cut.get(line))
+                            .copied()
+                            .unwrap_or(false)
+                    };
+                    let noisy = is_cut(from, line) || is_cut(into, other_line);
+                    if let Some(matches) = same_tail(
+                        other,
+                        usize::try_from(p).unwrap_or(usize::MAX),
+                        words,
+                        s,
+                        noisy,
+                    ) {
                         let (i, j) = if swap {
                             (line, other_line)
                         } else {
@@ -643,24 +698,74 @@ fn same_lines(a: &Fingerprint, b: &Fingerprint) -> Vec<(u32, u32, u32, u8)> {
     pairs
 }
 
+/// Matching words of a partial same-line pair that continues two shots'
+/// shared text past their best chain (see [`Overlap`]'s divergence veto).
+const RUN_PAIRED_WORDS: u32 = 3;
+
+/// Matching words from which [`same_tail`] tolerates a third of the words
+/// misread.
+const NOISY_TAIL_MATCHES: usize = 4;
+
+/// Lines of at most this many words do not count when spacing same-line
+/// pairs (see [`line_ranks`]).
+const FRAGMENT_LINE_WORDS: u32 = 2;
+
+/// Per body line, the number of lines before it with more than
+/// [`FRAGMENT_LINE_WORDS`] words. Fragments (a word or two OCR reads as a
+/// line of its own beside a hand, a stray mark) then do not stretch the
+/// spacing between the real lines two shots share.
+fn line_ranks(fp: &Fingerprint) -> Vec<u32> {
+    let mut rank = 0;
+    fp.line_starts
+        .windows(2)
+        .map(|bounds| {
+            let current = rank;
+            if bounds[1] - bounds[0] > FRAGMENT_LINE_WORDS {
+                rank += 1;
+            }
+            current
+        })
+        .collect()
+}
+
 /// Best chain of same-line pairs of one orientation, consecutive pairs at
 /// most [`RUN_MAX_LINE_SKIP`] lines apart on both sides with the same
-/// spacing within one line: `(pairs, matching words)` of the chain with the
-/// most matching words. `pairs` are sorted by orientation, then line.
-fn line_chain(pairs: &[(u32, u32, u32, u8)]) -> LineChain {
+/// spacing within one line (lines counted by `ranks` of `a` and `b`, see
+/// [`line_ranks`]): `(pairs, matching words)` of the chain with the most
+/// matching words. `pairs` are sorted by orientation, then line.
+fn line_chain(pairs: &[(u32, u32, u32, u8)], ranks: (&[u32], &[u32])) -> LineChain {
     let skip = u32::try_from(RUN_MAX_LINE_SKIP).unwrap_or(u32::MAX);
+    let rank = |line: u32, of: &[u32]| {
+        usize::try_from(line)
+            .ok()
+            .and_then(|line| of.get(line))
+            .copied()
+            .unwrap_or(line)
+    };
+    let pairs_ranked: Vec<(u32, u32)> = pairs
+        .iter()
+        .map(|&(i, j, _, _)| (rank(i, ranks.0), rank(j, ranks.1)))
+        .collect();
     // Per pair: (matching words, pairs, index of the chain's first pair).
     let mut chain = vec![(0_u32, 0_u32, 0_usize); pairs.len()];
     let mut best: Option<(u32, u32, usize, usize)> = None;
     for k in 0..pairs.len() {
-        let (i, j, matches, orientation) = pairs[k];
+        let (line_a, line_b, matches, orientation) = pairs[k];
+        let (i, j) = pairs_ranked[k];
         let mut value = (matches, 1, k);
         for l in (0..k).rev() {
-            let (pi, pj, _, previous) = pairs[l];
+            let (before_a, before_b, _, previous) = pairs[l];
+            let (pi, pj) = pairs_ranked[l];
             if previous != orientation || pi + skip < i {
                 break;
             }
-            if pi < i && pj < j && j - pj <= skip && (i - pi).abs_diff(j - pj) <= 1 {
+            if before_a < line_a
+                && before_b < line_b
+                && pi <= i
+                && pj <= j
+                && j - pj <= skip
+                && (i - pi).abs_diff(j - pj) <= 1
+            {
                 let candidate = (chain[l].0 + matches, chain[l].1 + 1, chain[l].2);
                 if (candidate.0, candidate.1) > (value.0, value.1) {
                     value = candidate;
@@ -744,23 +849,54 @@ impl Overlap {
 }
 
 fn ordered_overlap(a: &Fingerprint, b: &Fingerprint) -> Overlap {
-    let chain = line_chain(&same_lines(a, b));
+    let pairs = same_lines(a, b);
+    let chain = line_chain(&pairs, (&line_ranks(a), &line_ranks(b)));
     // Both go on with other lines before or after the shared ones: a passage
     // two pages share (a repeated epigraph or boilerplate), not two shots of
-    // one page, whose text would go on alike unless a shot ends there.
+    // one page, whose text would go on alike unless a shot ends there. Lines
+    // go on alike when they read alike, or, when either shot has lines cut
+    // by a hand or the frame, (within a line) are a same-line
+    // pair of at least [`RUN_PAIRED_WORDS`] words where one line starts
+    // inside the other (a partial line: a hand moved between shots swaps
+    // which shot's lines start inside the other's, and the chain's
+    // orientation with it). Identical lines (both orientations) do not
+    // count: two pages share those (dialogue tags).
+    let partial: Vec<(usize, usize)> = pairs
+        .iter()
+        .filter(|&&(i, j, words, orientation)| {
+            words >= RUN_PAIRED_WORDS
+                && !pairs
+                    .iter()
+                    .any(|&(oi, oj, _, other)| oi == i && oj == j && other != orientation)
+        })
+        .map(|&(i, j, _, _)| {
+            (
+                usize::try_from(i).unwrap_or(usize::MAX),
+                usize::try_from(j).unwrap_or(usize::MAX),
+            )
+        })
+        .collect();
+    let hands = a.cut.iter().any(|cut| *cut) || b.cut.iter().any(|cut| *cut);
+    let paired = |i: usize, j: usize| {
+        hands
+            && partial
+                .iter()
+                .any(|&(pi, pj)| pi.abs_diff(i) <= 1 && pj.abs_diff(j) <= 1)
+    };
+    let alike = |i: usize, j: usize| lines_alike(a, i, b, j) || paired(i, j);
     let d = RUN_DIVERGE_LINES;
     let (lines_a, lines_b) = (line_count(a), line_count(b));
     let before = chain.first.0 >= d
         && chain.first.1 >= d
         && (1..=d)
-            .filter(|t| lines_alike(a, chain.first.0 - t, b, chain.first.1 - t))
+            .filter(|t| alike(chain.first.0 - t, chain.first.1 - t))
             .count()
             * 2
             < d;
     let after = lines_a >= chain.last.0 + 1 + d
         && lines_b >= chain.last.1 + 1 + d
         && (1..=d)
-            .filter(|t| lines_alike(a, chain.last.0 + t, b, chain.last.1 + t))
+            .filter(|t| alike(chain.last.0 + t, chain.last.1 + t))
             .count()
             * 2
             < d;
@@ -855,21 +991,75 @@ impl Evidence {
     }
 }
 
+/// Text similarity ([`Fingerprint::similarity`]) at which two observations
+/// of about the same size are the same page whatever labels they read (see
+/// [`text_overwhelms`]).
+pub const MISREAD_LABEL_SIMILARITY: f32 = 0.7;
+
+/// How many times one set's summed label confidence must outweigh the
+/// other's for a [`text_overwhelms`] pair to join sets whose labels differ.
+///
+/// Two shots alone, equally sure of different numbers, stay apart.
+pub const MISREAD_MAJORITY: f32 = 1.5;
+
+/// Smallest ratio of the two observations' 5-shingle counts for
+/// [`text_overwhelms`]: a shot holding much more text (a spread detected as
+/// one page) must not vouch for either page.
+pub const MISREAD_LABEL_SIZE_RATIO: f32 = 0.6;
+
+/// Whether two observations' text is so much the same page that a label
+/// either read is a misread, whatever the digits.
+///
+/// Both are long, about the same size ([`MISREAD_LABEL_SIZE_RATIO`]), with
+/// 5-shingle Jaccard at least [`LABEL_VETO_OVERRIDE_J5`] and similarity at
+/// least [`MISREAD_LABEL_SIMILARITY`].
+///
+/// Real shots misread page numbers in ways no digit confusion covers (a
+/// footnote digit or the fast margin pass taken for the number: "1" or "4"
+/// on page 6); distinct pages, even of very repetitive prose, stay far below
+/// these thresholds.
+#[must_use]
+pub fn text_overwhelms(a: &Fingerprint, b: &Fingerprint) -> bool {
+    let (small, large) = (
+        a.shingles5.len().min(b.shingles5.len()),
+        a.shingles5.len().max(b.shingles5.len()),
+    );
+    !a.is_short()
+        && !b.is_short()
+        && ratio(small, large) >= MISREAD_LABEL_SIZE_RATIO
+        && a.jaccard5(b) >= LABEL_VETO_OVERRIDE_J5
+        && a.similarity(b) >= MISREAD_LABEL_SIMILARITY
+}
+
 /// Whether two observations carry different, confidently read labels.
 ///
 /// Such observations are different pages unless the text overlap reaches
 /// [`LABEL_VETO_OVERRIDE_J5`] and one label is a single-digit OCR confusion
-/// of the other (a misread of the same page).
+/// of the other (a misread of the same page), or their text
+/// [overwhelms](text_overwhelms) the labels.
 #[must_use]
 pub fn labels_conflict(a: &Fingerprint, b: &Fingerprint) -> bool {
     match (a.confident_label(), b.confident_label()) {
         (Some(x), Some(y)) if x != y => {
-            !(is_confusion(x, y)
+            !((is_confusion(x, y)
                 && (a.jaccard5(b) >= LABEL_VETO_OVERRIDE_J5
                     || containment(&a.shingles5, &b.shingles5) >= 2.0 * LABEL_VETO_OVERRIDE_J5))
+                || text_overwhelms(a, b))
         }
         _ => false,
     }
+}
+
+/// Which differing dominant labels a merge may join (see `UnionFind::union`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waiver {
+    /// None.
+    None,
+    /// OCR digit confusions, for a pair of confidently labeled shots with
+    /// whole-page text overlap.
+    Confusion,
+    /// Any: the pair's text [overwhelms](text_overwhelms) the labels.
+    Any,
 }
 
 fn is_confusion(x: PageLabel, y: PageLabel) -> bool {
@@ -1018,6 +1208,15 @@ impl UnionFind {
         x
     }
 
+    /// Whether one set's dominant label outweighs the other's by
+    /// [`MISREAD_MAJORITY`] (summed read confidence): the other is then the
+    /// misread.
+    fn outvoted(&self, a: usize, b: usize) -> bool {
+        let weight = |root: usize| self.labels[root].values().copied().fold(0.0_f32, f32::max);
+        let (wa, wb) = (weight(a), weight(b));
+        wa.max(wb) >= MISREAD_MAJORITY * wa.min(wb)
+    }
+
     /// The label with the most summed confidence in the set rooted at `root`.
     fn dominant(&self, root: usize) -> Option<PageLabel> {
         self.labels[root]
@@ -1028,12 +1227,14 @@ impl UnionFind {
 
     /// Unions the sets of `a` and `b`; unless `force`, refuses when they
     /// share a still or when their dominant confident labels differ, unless
-    /// they are an OCR digit confusion of each other and the pair is `vetted`
-    /// (both confidently labeled, whole-page text overlap: checked by
-    /// [`labels_conflict`]). So an unlabeled bridging observation (e.g. a
-    /// misdetected spread holding two pages' text) never chains two
-    /// differently numbered pages. Returns whether they are now one set.
-    fn union(&mut self, a: usize, b: usize, force: bool, vetted: bool) -> bool {
+    /// the pair's `waiver` allows it: they are an OCR digit confusion of
+    /// each other and the pair is vetted (both confidently labeled,
+    /// whole-page text overlap: checked by [`labels_conflict`]), or the
+    /// pair's own text [overwhelms](text_overwhelms) any label. So an
+    /// unlabeled bridging observation (e.g. a misdetected spread holding two
+    /// pages' text) never chains two differently numbered pages. Returns
+    /// whether they are now one set.
+    fn union(&mut self, a: usize, b: usize, force: bool, waiver: Waiver) -> bool {
         let (ra, rb) = (self.find(a), self.find(b));
         if ra == rb {
             return true;
@@ -1044,7 +1245,8 @@ impl UnionFind {
             }
             if let (Some(x), Some(y)) = (self.dominant(ra), self.dominant(rb))
                 && x != y
-                && !(vetted && is_confusion(x, y))
+                && !((waiver == Waiver::Any && self.outvoted(ra, rb))
+                    || (waiver != Waiver::None && is_confusion(x, y)))
             {
                 return false;
             }
@@ -1119,16 +1321,31 @@ fn candidate_pairs(fingerprints: &[Fingerprint]) -> Vec<(usize, usize)> {
                 && intersection(&x.sample3, &y.sample3) > 0
                 && intersection(&x.shingles3, &y.shingles3) >= RUN_MIN_SHARED_SHINGLES
             {
-                pairs.push((a.min(b), a.max(b)));
+                pairs.push(pair_key(a, b));
             }
         }
     }
     pairs.sort_unstable();
     pairs.dedup();
-    pairs
+    pairs.into_iter().map(pair_of).collect()
 }
 
-fn push_group_pairs<K: PartialEq>(entries: &[(K, usize)], pairs: &mut Vec<(usize, usize)>) {
+/// A candidate pair `(min, max)` packed into one integer (cheap to sort and
+/// deduplicate: tens of thousands of duplicates per solve).
+fn pair_key(a: usize, b: usize) -> u64 {
+    let (low, high) = (a.min(b), a.max(b));
+    (u64::try_from(low).unwrap_or(u64::MAX) << 32) | u64::try_from(high).unwrap_or(u64::MAX)
+}
+
+/// The pair packed by [`pair_key`].
+fn pair_of(key: u64) -> (usize, usize) {
+    (
+        usize::try_from(key >> 32).unwrap_or(usize::MAX),
+        usize::try_from(key & u64::from(u32::MAX)).unwrap_or(usize::MAX),
+    )
+}
+
+fn push_group_pairs<K: PartialEq>(entries: &[(K, usize)], pairs: &mut Vec<u64>) {
     let mut start = 0;
     while start < entries.len() {
         let mut end = start + 1;
@@ -1140,7 +1357,7 @@ fn push_group_pairs<K: PartialEq>(entries: &[(K, usize)], pairs: &mut Vec<(usize
             for (i, (_, a)) in group.iter().enumerate() {
                 for (_, b) in &group[i + 1..] {
                     if a != b {
-                        pairs.push(((*a).min(*b), (*a).max(*b)));
+                        pairs.push(pair_key(*a, *b));
                     }
                 }
             }
@@ -1201,10 +1418,10 @@ pub fn cluster(
 ) -> Vec<Vec<usize>> {
     let mut sets = UnionFind::new(fingerprints);
     for (a, b) in forced {
-        sets.union(*a, *b, true, true);
+        sets.union(*a, *b, true, Waiver::Any);
     }
     let oversized = oversized(fingerprints);
-    let mut merges: Vec<(f32, usize, usize, bool)> = candidate_pairs(fingerprints)
+    let mut merges: Vec<(f32, usize, usize, Waiver)> = candidate_pairs(fingerprints)
         .into_iter()
         .filter(|(a, b)| !detached.contains(a) && !detached.contains(b))
         .filter_map(|(a, b)| {
@@ -1222,16 +1439,33 @@ pub fn cluster(
                 return None;
             }
             // Only a pair whose own labels were vetted by `labels_conflict`
-            // may join confusable labels.
-            let vetted = matches!(ev, Evidence::Text(_) | Evidence::Containment(_))
+            // may join confusable labels; only one whose text overwhelms
+            // labels may join any.
+            let waiver = if text_overwhelms(&fingerprints[a], &fingerprints[b]) {
+                Waiver::Any
+            } else if matches!(ev, Evidence::Text(_) | Evidence::Containment(_))
                 && fingerprints[a].confident_label().is_some()
-                && fingerprints[b].confident_label().is_some();
-            Some((ev.strength(), a, b, vetted))
+                && fingerprints[b].confident_label().is_some()
+            {
+                Waiver::Confusion
+            } else {
+                Waiver::None
+            };
+            Some((ev.strength(), a, b, waiver))
         })
         .collect();
     merges.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
-    for (_, a, b, vetted) in merges {
-        sets.union(a, b, false, vetted);
+    // Pairs whose text overwhelms their labels but whose sets' labels did
+    // not (yet) outvote each other are retried once all other merges are
+    // done (more shots of the page may have joined by then).
+    let mut refused = Vec::new();
+    for (_, a, b, waiver) in merges {
+        if !sets.union(a, b, false, waiver) && waiver == Waiver::Any {
+            refused.push((a, b));
+        }
+    }
+    for (a, b) in refused {
+        sets.union(a, b, false, Waiver::Any);
     }
     let mut clusters: Vec<Vec<usize>> = Vec::new();
     let mut slot_of_root = vec![usize::MAX; fingerprints.len()];

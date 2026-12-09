@@ -42,6 +42,7 @@ fn scan_spec() -> impl Strategy<Value = ScanSpec> {
                 junk: 0.0,
                 one_side,
                 partial: 0.0,
+                hands: 0.0,
             },
         )
 }
@@ -168,6 +169,7 @@ fn heavy_misreads_rarely_disturb_order() {
             junk: 0.0,
             one_side: rng.unit() * 0.1,
             partial: 0.0,
+            hands: 0.0,
         };
         let scan = simulate_scan(&book, &spec, rng.next_u64());
         let eval = evaluate(&book, &scan, &solve(&scan.observations, &[]));

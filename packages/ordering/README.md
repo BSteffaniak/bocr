@@ -9,7 +9,8 @@ pub fn continuity(prev: &str, next: &str) -> f32;                 // text flow a
 ```
 
 Also public: `cluster` (identity step only), `fuse` (line fusion), `completeness` (per-page
-"how much of this page was captured" estimate), `Fingerprint` + `fingerprint_score` /
+"how much of this page was captured" estimate), `page_coverage` (what of a page is still
+unread, in the live camera's frame), `page_text_clean`, `Fingerprint` + `fingerprint_score` /
 `evidence` / `Fingerprint::ordered_overlap` (cache a fingerprint per observation for repeated
 live checks), `confusions` (OCR digit confusions), `Boundary`, and the thresholds.
 
@@ -53,6 +54,15 @@ does not matter. 800 observations solve in a few milliseconds in release builds.
      Distinct pages of a ten-phrase-vocabulary text (60 pages) reach at most 17 passage words,
      0 edge words and 26 line-chain words.
 
+   **Misread numbers:** two shots of about the same size (5-shingle counts within 0.6×) with
+   `J5` ≥ 0.3 and similarity ≥ 0.7 are the same page whatever numbers they read (a footnote
+   digit or the margin pass read as the number), and may join sets with different dominant
+   labels when one set's label outweighs the other's 1.5× (summed confidence; such pairs
+   are retried after all other merges). Two lone shots equally sure of different numbers
+   stay apart. Hand shots: lines cut by a hand count as alike in the divergence veto; in
+   same-line chains a cut line may have a third of its words misread (from 4 matches), and
+   fragment lines of ≤ 2 words do not count when spacing the chain.
+
    Union-find merges strongest evidence first and never joins sets containing the same still
    (spread partners). Sets whose dominant confident labels differ only join through a pair of
    two confidently labeled shots with whole-page text overlap (Text/Containment) whose labels
@@ -63,17 +73,41 @@ does not matter. 800 observations solve in a few milliseconds in release builds.
    conflicting Detach/Merge wins, conflict reported).
 2. **Fusion.** Base = `PreferShot` or highest `quality_score` (tie: lowest id). Other shots,
    best first, are aligned line-by-line by a maximum-weight common subsequence with free gaps
-   (overlap-aware: any vertical offset), banded ±4 around the offsets of identical lines and
-   the diagonal, full matrix when no line is identical (line similarity = exact match, else
+   (overlap-aware: any vertical offset), anchored on lines identical and unique on both sides,
+   the stretches between them banded ±4 around the offsets of identical lines and the
+   diagonal, full matrix when no line is identical (line similarity = exact match, else
    word-multiset Dice when clearly high/low, else character-trigram Dice; ≥ 0.5 to align).
-   Aligned lines merge word by word (fuzzy word LCS, ≥ 2 matches forming a dense block):
-   matched words keep the more confident reading, the unmatched start/end comes from the line
-   that has more there (a cut line never replaces a full one; left + right crops splice);
-   otherwise the more confident line wins. Other-shot lines before the first / after the last
-   aligned pair extend the page; inside, they are inserted where the base has nothing. Inserted
-   lines need confidence ≥ 60, or ≥ 25 with ≥ 70% dictionary words. Unaligned runs on both
-   sides pair positionally (fully if equal length, else from the side next to the aligned
-   lines at the page's ends). A shot sharing no line yet is retried after the others.
+   Cut lines (`OcrLine::cut_start`/`cut_end`: hand or frame edge) also align with a line
+   containing their words, and a left part with a right part sharing a word.
+   Aligned lines merge word by word (fuzzy word LCS preferring contiguous matches, ≥ 2 matches
+   forming a dense block): matched words are voted on (clearly more plausible, then more
+   votes, then more confident). Of the unmatched starts/ends, a reading not cut there beats a
+   cut one, then a confident one beats an unconfident one, then one clearly longer *in
+   letters* (≥ 1.5 × + 3) wins (the other was cut); similar spans are rival readings of the
+   same words and are voted on as runs. (Counting tokens let "fhe J nities" beat
+   "opportunities".) The left and right parts of a line cut by hands on opposite sides join
+   at the words both read, or end to end. Lines that do not share enough words keep the
+   better reading (full over shorter cut, non-suspect, more plausible). Other-shot lines
+   before the first / after the last aligned pair extend the page; inside, they are inserted
+   where the base has nothing. Inserted lines need confidence ≥ 60, or ≥ 25 with ≥ 70%
+   dictionary words. Unaligned runs on both sides pair positionally (fully if equal length,
+   else from the side next to the aligned lines at the page's ends); runs holding a cut line
+   pair in order by a looser similarity instead (lines hidden whole in one shot get
+   inserted). A shot sharing no line yet is retried after the others. Finally a top/bottom
+   line read by one shot only is dropped when ≥ 2 other shots showed that place (page image,
+   not occluded, past their own lines) and read nothing: a running footer or header one shot
+   took for body text. Every fused line lists the shot lines it was read from (`readings`)
+   and whether it is still cut. Before aligning, a shot's line cut at its end and a line cut at
+   its start on the same row to its right (OCR read one printed line as two parts around a
+   hand) are joined into one line with a hole; a reading that saw the middle fills it, and a
+   hole no shot filled leaves the line cut at the end. A word one shot read between two
+   matched words that ≥ 2 more shots read nothing for (a stray mark) is dropped. Inside the
+   page, a suspect or cut line read by one shot is dropped when ≥ 2 other shots read the
+   lines on either side less than 1.5 pitches apart (no room for it), the place not
+   occluded. A line the lexicon flags (rare names, a footnote digit) is
+   not suspect when 2 shots read the same normalized words (one word may be ≤ 2 characters
+   off) confidently (line confidence ≥ 70), not layout-suspect and not cut, and the line is
+   fairly plausible (badness ≤ 0.35), or when 3 such shots do.
 3. **Labels.** Per page, printed numbers are combined by noisy-OR confidence. Candidates: read
    labels, single-digit OCR confusions (`1↔7`, `3↔8`, `5↔6`, `5↔8`, `6↔8`, ...) and partner-derived
    labels. Scores: read confidence (unread candidates −0.35), spread parity (left even, right
@@ -109,6 +143,18 @@ the page's 75th-percentile line length / the book's median, `fraction` = their p
 (values ≥ 0.9 reported as 1). No entries with fewer than 5 pages with text; pages without
 text have no entry.
 
+**Coverage** (`page_coverage(page, observations, completeness)`, for the live scan view):
+`PageCoverage { done, reference, missing, where_missing }` in the frame of the page's most
+recent shot (`reference`). Each member shot is placed relative to the fused lines through
+`FusedLine::readings` (line centers, piecewise linear; text column from its line edges), so
+`missing` (rectangles normalized by the reference shot's `page_size`) holds: the unseen part
+of every line still cut, every suspect line's band unless the text is clean anyway, and every
+place in the text column no shot saw while at least one shot had a hand (`occluded`) over it
+(including whole lines hidden in every shot). `done` = `page_text_clean` (lines, ≤ 1 stray
+suspect line, no cut line) and nothing missing and completeness (when known) ≥ 0.9.
+`where_missing` sums the areas into Left/Right/Top/Bottom/Middle for guidance text. One page
+costs well under a millisecond (a 4-rows-per-line × 16-column grid sampled per shot).
+
 **Continuity** looks at how the previous page ends (sentence end, clause punctuation, bare
 word, hyphen) and how the next starts (lowercase/uppercase), checks hyphen joins against
 `bocr_lexicon`, a tiny function-word bigram rule and quote balance; ~0.95 for a dictionary
@@ -122,7 +168,9 @@ blank pages, alternating headers), a scan simulator (spreads or single pages, sk
 backtracking, repeats, OCR noise, occlusion, digit-confusion misreads, junk, and with
 `ScanSpec::partial` pages captured only as 2-3 partial shots: top/bottom or three-band
 vertical crops with garbled cut-edge lines, left/right crops with cut words, a thumb over a
-corner plus a crop showing it, page numbers only when in view), `crop_page` for hand-built
-crops, `evaluate` against ground truth and `line_recall` (true lines found in fused text, in
+corner plus a crop showing it, page numbers only when in view; with `ScanSpec::hands` pages
+shot 2-3 times with a hand moved between shots, see `hand_layouts`: words under the hand
+dropped, lines under it absent, cut flags, `occluded`, `page_size` and per-shot framing),
+`crop_page` and `hand_shot` for hand-built crops and hand shots, `evaluate` against ground truth and `line_recall` (true lines found in fused text, in
 order). Property tests use a fixed seed (`PROPTEST_SEED`, `PROPTEST_CASES`
 override).

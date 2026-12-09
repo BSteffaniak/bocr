@@ -192,6 +192,7 @@ fn dump_env() {
         junk: s[7],
         one_side: s[8],
         partial: s.get(9).copied().unwrap_or(0.0),
+        hands: s.get(10).copied().unwrap_or(0.0),
     };
     let drop = std::env::var("DROP")
         .ok()

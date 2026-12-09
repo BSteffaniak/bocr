@@ -6,24 +6,40 @@
 //! short-circuited by exact equality and clear word-level Dice; only pairs
 //! with similarity ≥ [`LINE_MATCH`] may align). Gaps cost nothing anywhere,
 //! so the alignment is overlap-aware: a top-of-page shot and a bottom-of-page
-//! shot align on their shared lines at any vertical offset. The search is
-//! banded around the offsets of textually identical lines (and the main
-//! diagonal); without any identical line it covers the full matrix.
+//! shot align on their shared lines at any vertical offset. Lines whose text
+//! is identical and unique on both sides anchor the alignment; the stretches
+//! between anchors are searched banded around the offsets of textually
+//! identical lines (and the main diagonal), or fully without any.
+//!
+//! A line may be **cut** (`OcrLine::cut_start` / `cut_end`: its text goes on
+//! into a part of the page the shot did not see, under a hand or past the
+//! frame edge). A cut line aligns with a line holding all its words (but a
+//! fragment at the cut), and the left part of a line (cut at its end) with
+//! its right part (cut at its start) when they share a word.
 //!
 //! Then, per aligned pair and per run of unaligned lines:
 //!
 //! * aligned pairs are merged at word level ([`MERGE_MIN_WORDS`] fuzzy word
-//!   matches): every matched word keeps its more confident reading and the
-//!   unmatched start and end of the line come from whichever line has more
-//!   of them, so a left-cut and a right-cut reading of one line splice into
-//!   the full line and a half line never replaces a full one. Lines that do
-//!   not share enough words keep the more plausible reading;
+//!   matches, the most contiguous of equally long matchings): matched words
+//!   are voted on, and of the unmatched starts (and ends) a reading not cut
+//!   there beats one that is, then a confidently read one, then one clearly
+//!   longer **in letters** (the other was cut without a flag); starts of
+//!   about the same length are two readings of the same words and the vote
+//!   below decides. Counting tokens instead would let a garbled reading that
+//!   splits one word into several ("fhe J nities" for "opportunities") pass
+//!   for the longer one. So a left-cut and a right-cut reading of one line
+//!   splice into the full line and a half line never replaces a full one.
+//!   The left and right parts of a line cut by hands on opposite sides join
+//!   at the words both read (or end to end), dropping fragments at the cuts;
+//!   the joined line is cut only where its outer parts are. Lines that do
+//!   not share enough words keep the better reading: a full one over a
+//!   shorter cut one, then the more plausible;
 //! * choices between readings prefer plausible text over raw recognizer
-//!   confidence (ROVER-style): of two differing readings of one word, the one
-//!   [`bocr_lexicon::assess_word`] finds clearly more plausible wins, then
-//!   the one more shots agree on (votes), then the more confident one; of
-//!   two whole lines, a non-suspect one wins over a suspect one, then the
-//!   higher [`bocr_lexicon::assess_line`] score;
+//!   confidence (ROVER-style): of two differing readings of one word (or
+//!   run of words), the one [`bocr_lexicon::assess_word`] finds clearly more
+//!   plausible wins, then the one more shots agree on (votes), then the more
+//!   confident one; of two whole lines, a non-suspect one wins over a
+//!   suspect one, then the higher [`bocr_lexicon::assess_line`] score;
 //! * lines of the other shot before the first aligned pair (prefix) or after
 //!   the last one (suffix) extend the page at that end; runs inside are
 //!   inserted where the fused text has no unaligned lines (e.g. occluded in
@@ -35,18 +51,30 @@
 //! * unaligned runs on both sides are treated as badly read versions of the
 //!   same lines and paired positionally: fully when of equal length, else
 //!   (at the page's ends) from the side next to the aligned lines, the rest
-//!   of the longer run extending the page;
+//!   of the longer run extending the page. When a run holds a cut line
+//!   (hands hid different parts of the page in each shot, so a line may be
+//!   missing from one side entirely) it is paired in order instead, by a
+//!   looser similarity that also pairs the two parts of a line sharing no
+//!   word; the rest of the fused lines stay and the rest of the shot's are
+//!   inserted;
 //! * a shot sharing no line with the fused text yet is retried after the
 //!   other shots (another shot may bridge it); one that never aligns is
 //!   left out.
+//!
+//! Finally, a line at the top or bottom of the page read by a single shot
+//! is dropped when at least [`ABSENT_MIN_SHOTS`] other shots showed that
+//! place (inside their page image, not occluded, past their own first or
+//! last line) and read nothing there: margin text such as a running footer
+//! one shot took for body text.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
 use bocr_lexicon::LineAssessment;
-use bocr_ocr_models::OcrWord;
-use bocr_ordering_models::{FusedLine, Observation, ObservationId};
+use bocr_ocr_models::{OcrLine, OcrWord};
+use bocr_ordering_models::{FusedLine, LineRef, Observation, ObservationId};
 
+use crate::geometry::{Frame, Sight};
 use crate::text::{dice, fuzzy_equal, fuzzy_key, mix64, ratio, token_hash, trigrams};
 
 /// Minimum line similarity for two lines to align.
@@ -82,8 +110,50 @@ const EDGE_MIN_CONFIDENCE: f32 = 35.0;
 /// decided by plausibility alone.
 pub const PLAUSIBILITY_MARGIN: f32 = 0.25;
 
+/// Characters (letters and digits) by which the longer of two unmatched line
+/// starts (or ends) must exceed 1.5 times the shorter to count as the other
+/// reading being cut there; closer spans are two readings of the same words.
+const EDGE_SPAN_SLACK: usize = 3;
+
+/// Fewest other shots that must show nothing where a single shot read a
+/// top or bottom line for that line to be dropped as margin text.
+///
+/// The other shots must show that place inside their page image, not
+/// occluded and past their own first or last line: the line is then a
+/// running footer or header the shot took for body text.
+pub const ABSENT_MIN_SHOTS: usize = 2;
+
+/// Fewest letters of a word for a typo-tolerant match where two parts of a
+/// line cut on opposite sides overlap.
+const JOIN_FUZZY_MIN_LETTERS: u64 = 6;
+
+/// Line pitches between the lines around a doubtful line (suspect or cut,
+/// read by one shot) below which another shot leaves no room for it (see
+/// [`drop_margin_lines`]).
+const INTERIOR_ROOM: f32 = 1.5;
+
+/// Fewest shared words for a cut line to align with a line containing them.
+const CUT_MATCH_WORDS: usize = 2;
+
+/// Where a line came from and what is known about its extent.
+#[allow(clippy::struct_excessive_bools)] // Independent facts (layout, cuts, hole), no state machine.
+struct Origin {
+    source: ObservationId,
+    /// Index of the line in the source observation's body.
+    index: usize,
+    confidence: f32,
+    layout_suspect: bool,
+    cut_start: bool,
+    cut_end: bool,
+    /// Whether part of the middle of the line is unseen (see [`Line::hole`]).
+    hole: bool,
+    /// Shot lines merged into this one.
+    readings: Vec<LineRef>,
+}
+
 /// One line of one shot or a merged line. Trigrams are computed only when two
 /// lines are not textually identical.
+#[allow(clippy::struct_excessive_bools)] // Independent facts (layout, cuts, hole), no state machine.
 struct Line<'a> {
     source: ObservationId,
     /// Index of the line in the source observation's body.
@@ -91,11 +161,26 @@ struct Line<'a> {
     confidence: f32,
     words: Cow<'a, [OcrWord]>,
     /// Per word: how many shots read it this way, and the best competing
-    /// reading (ROVER-style voting across shots). Empty: one vote each, no
-    /// competing readings (a single shot's line).
+    /// reading (ROVER-style voting across shots). Empty: `votes` votes each,
+    /// no competing readings (a single shot's line, or identical readings).
     tallies: Vec<Tally>,
+    /// Votes of every word while `tallies` is empty.
+    votes: u16,
     /// Whether every reading the line came from had a layout problem.
     layout_suspect: bool,
+    /// Whether the text continues before the first word into an area the
+    /// chosen readings of the line start did not see.
+    cut_start: bool,
+    /// Whether the text continues after the last word unseen.
+    cut_end: bool,
+    /// Whether words are missing between two of its words: the left and
+    /// right parts of a printed line one shot read as separate lines on
+    /// either side of a hand, joined, until a reading that saw the middle is
+    /// merged in.
+    hole: bool,
+    /// Shot lines merged into this one; empty: only `(source, index)`
+    /// (a single shot's line, no allocation).
+    readings: Vec<LineRef>,
     /// Normalized hash of each word (0: no letters or digits), followed by
     /// the non-zero ones sorted (one allocation; see `hashes`/`sorted`).
     hash_buffer: Vec<u64>,
@@ -106,17 +191,23 @@ struct Line<'a> {
 }
 
 impl<'a> Line<'a> {
-    fn new(
-        source: ObservationId,
-        index: usize,
-        confidence: f32,
+    fn new(origin: Origin, words: Cow<'a, [OcrWord]>, tallies: Vec<Tally>) -> Self {
+        Self::hashed(origin, words, tallies, None)
+    }
+
+    /// [`Line::new`] with the words' normalized hashes, when known.
+    fn hashed(
+        origin: Origin,
         words: Cow<'a, [OcrWord]>,
         tallies: Vec<Tally>,
-        layout_suspect: bool,
+        hashes: Option<&[u64]>,
     ) -> Self {
         let count = words.len();
         let mut hash_buffer: Vec<u64> = Vec::with_capacity(2 * count);
-        hash_buffer.extend(words.iter().map(|word| token_hash(&word.text).unwrap_or(0)));
+        match hashes {
+            Some(hashes) if hashes.len() == count => hash_buffer.extend_from_slice(hashes),
+            _ => hash_buffer.extend(words.iter().map(|word| token_hash(&word.text).unwrap_or(0))),
+        }
         let key = hash_buffer
             .iter()
             .filter(|hash| **hash != 0)
@@ -130,12 +221,17 @@ impl<'a> Line<'a> {
         }
         hash_buffer[count..].sort_unstable();
         Self {
-            source,
-            index,
-            confidence,
+            source: origin.source,
+            index: origin.index,
+            confidence: origin.confidence,
             words,
             tallies,
-            layout_suspect,
+            votes: 1,
+            layout_suspect: origin.layout_suspect,
+            cut_start: origin.cut_start,
+            cut_end: origin.cut_end,
+            hole: origin.hole,
+            readings: origin.readings,
             hash_buffer,
             key,
             grams: OnceCell::new(),
@@ -143,16 +239,44 @@ impl<'a> Line<'a> {
         }
     }
 
-    fn of(observation: &'a Observation, index: usize) -> Self {
+    fn of(observation: &'a Observation, index: usize, hashes: Option<&[u64]>) -> Self {
         let line = &observation.body[index];
-        Self::new(
-            observation.id,
-            index,
-            line.confidence,
+        Self::hashed(
+            Origin {
+                source: observation.id,
+                index,
+                confidence: line.confidence,
+                layout_suspect: line.layout_suspect,
+                cut_start: line.cut_start,
+                cut_end: line.cut_end,
+                hole: false,
+                readings: Vec::new(),
+            },
             Cow::Borrowed(&line.words),
             Vec::new(),
-            line.layout_suspect,
+            hashes,
         )
+    }
+
+    /// Whether part of the line is unseen: cut at either end, or a hole.
+    const fn cut(&self) -> bool {
+        self.cut_start || self.cut_end || self.hole
+    }
+
+    /// Words at the line's cut ends that `other` does not have (fragments of
+    /// words straddling the cut), 0-2.
+    fn fragments(&self, other: &Self) -> usize {
+        let hashes = self.hashes();
+        let missing = |hash: Option<&u64>| {
+            hash.is_some_and(|hash| *hash != 0 && other.sorted().binary_search(hash).is_err())
+        };
+        usize::from(self.cut_start && missing(hashes.first()))
+            + usize::from(self.cut_end && hashes.len() > 1 && missing(hashes.last()))
+    }
+
+    /// Letters and digits of the line.
+    fn span(&self) -> usize {
+        span(&self.words)
     }
 
     /// Text plausibility of the line; suspect also when its layout is.
@@ -173,18 +297,41 @@ impl<'a> Line<'a> {
         &self.hash_buffer[..self.words.len()]
     }
 
-    /// The tally of word `index`.
-    fn tally(&self, index: usize) -> &Tally {
-        static SINGLE: Tally = Tally::single();
-        self.tallies.get(index).unwrap_or(&SINGLE)
+    /// Votes for word `index` as read.
+    fn votes(&self, index: usize) -> u16 {
+        self.tallies
+            .get(index)
+            .map_or(self.votes, |tally| tally.votes)
+    }
+
+    /// The best competing reading of word `index` with its votes.
+    fn runner_up(&self, index: usize) -> Option<&(OcrWord, u16)> {
+        self.tallies
+            .get(index)
+            .and_then(|tally| tally.runner_up.as_deref())
     }
 
     /// Appends the tallies of words `range` to `out`.
     fn extend_tallies(&self, out: &mut Vec<Tally>, range: std::ops::Range<usize>) {
         if self.tallies.is_empty() {
-            out.extend(range.map(|_| Tally::single()));
+            out.extend(range.map(|_| Tally {
+                votes: self.votes,
+                runner_up: None,
+            }));
         } else {
             out.extend_from_slice(&self.tallies[range]);
+        }
+    }
+
+    /// The shot lines merged into this one, ascending.
+    fn readings(&self) -> Cow<'_, [LineRef]> {
+        if self.readings.is_empty() {
+            Cow::Owned(vec![LineRef {
+                observation: self.source,
+                line: u32::try_from(self.index).unwrap_or(u32::MAX),
+            }])
+        } else {
+            Cow::Borrowed(&self.readings)
         }
     }
 
@@ -211,10 +358,28 @@ impl<'a> Line<'a> {
         if self.key == other.key {
             return 1.0;
         }
-        let words = ratio(
-            2 * intersection_multiset(self.sorted(), other.sorted()),
-            self.sorted().len() + other.sorted().len(),
-        );
+        let shared = intersection_multiset(self.sorted(), other.sorted());
+        let words = ratio(2 * shared, self.sorted().len() + other.sorted().len());
+        // A cut line (part hidden by a hand or the frame edge) is a run of
+        // the full line's words: it aligns when nearly all its words are
+        // there.
+        if words < LINE_MATCH && shared > 0 && (self.cut() || other.cut()) {
+            let smaller = self.sorted().len().min(other.sorted().len());
+            // The left and right parts of one line (hands on either side)
+            // share only the words both saw.
+            // A cut line all of whose words (but a fragment at the cut) the
+            // other line has is a part of it.
+            let contained = |cut: &Self, whole: &Self| {
+                cut.cut() && shared + cut.fragments(whole) >= cut.sorted().len()
+            };
+            if (shared >= CUT_MATCH_WORDS && shared * 5 >= smaller * 4)
+                || contained(self, other)
+                || contained(other, self)
+                || complementary(self, other).is_some()
+            {
+                return LINE_MATCH;
+            }
+        }
         if words >= LINE_MATCH || words < 0.15 {
             words
         } else {
@@ -259,12 +424,14 @@ struct Tally {
     runner_up: Option<Box<(OcrWord, u16)>>,
 }
 
-impl Tally {
-    const fn single() -> Self {
-        Self {
-            votes: 1,
-            runner_up: None,
-        }
+/// Whether `a` and `b` are the two parts of one line that hands (or the
+/// frame) cut on opposite sides: one cut only at its end (the left part),
+/// the other only at its start. Returns whether `a` is the left part.
+const fn complementary(a: &Line<'_>, b: &Line<'_>) -> Option<bool> {
+    match (a.cut_start, a.cut_end, b.cut_start, b.cut_end) {
+        (false, true, true, false) => Some(true),
+        (true, false, false, true) => Some(false),
+        _ => None,
     }
 }
 
@@ -323,15 +490,107 @@ fn identical_offsets(base: &[Line<'_>], other: &[Line<'_>]) -> Vec<isize> {
     counts.into_iter().map(|(offset, _)| offset).collect()
 }
 
+/// Pairs `(i, j)` of textually identical lines whose text occurs once on
+/// each side, ascending on both sides: the longest such chain.
+fn unique_anchors(base: &[Line<'_>], other: &[Line<'_>]) -> Vec<(usize, usize)> {
+    let keys = |lines: &[Line<'_>]| {
+        let mut keys: Vec<(u64, usize)> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !line.sorted().is_empty())
+            .map(|(index, line)| (line.key, index))
+            .collect();
+        keys.sort_unstable();
+        keys
+    };
+    let (base_keys, other_keys) = (keys(base), keys(other));
+    let unique = |keys: &[(u64, usize)], at: usize| {
+        (at == 0 || keys[at - 1].0 != keys[at].0)
+            && keys.get(at + 1).is_none_or(|next| next.0 != keys[at].0)
+    };
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < base_keys.len() && j < other_keys.len() {
+        match base_keys[i].0.cmp(&other_keys[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                if unique(&base_keys, i) && unique(&other_keys, j) {
+                    pairs.push((base_keys[i].1, other_keys[j].1));
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    pairs.sort_unstable();
+    // Longest chain increasing in `j` (patience sorting with predecessors).
+    let mut tails: Vec<usize> = Vec::new();
+    let mut previous = vec![usize::MAX; pairs.len()];
+    for pair in 0..pairs.len() {
+        let at = tails.partition_point(|&tail| pairs[tail].1 < pairs[pair].1);
+        if at > 0 {
+            previous[pair] = tails[at - 1];
+        }
+        if at == tails.len() {
+            tails.push(pair);
+        } else {
+            tails[at] = pair;
+        }
+    }
+    let mut chain = Vec::with_capacity(tails.len());
+    let mut link = tails.last().copied().unwrap_or(usize::MAX);
+    while link != usize::MAX {
+        chain.push(pairs[link]);
+        link = previous[link];
+    }
+    chain.reverse();
+    chain
+}
+
 /// Maximum-weight common subsequence of lines (gaps are free, so leading and
-/// trailing overhangs on either side cost nothing). Pairs are considered
-/// near identical-line offsets and the main diagonal, or everywhere when no
-/// line is identical.
+/// trailing overhangs on either side cost nothing).
+///
+/// Lines whose text is identical and unique on both sides anchor the
+/// alignment (the longest chain of them); the stretches between anchors are
+/// aligned by [`align_span`]. Without anchors the whole is.
 fn align(base: &[Line<'_>], other: &[Line<'_>]) -> Vec<Step> {
     let (n, m) = (base.len(), other.len());
     // Fast path: same number of lines, each matching its counterpart.
     if n == m && (0..n).all(|i| base[i].similarity(&other[i]) >= LINE_MATCH) {
         return (0..n).map(|i| Step::Pair(i, i)).collect();
+    }
+    let anchors = unique_anchors(base, other);
+    if anchors.is_empty() {
+        return align_span(base, other);
+    }
+    let mut steps = Vec::with_capacity(n + m);
+    let (mut from_i, mut from_j) = (0, 0);
+    for (i, j) in anchors.into_iter().chain(std::iter::once((n, m))) {
+        let span = align_span(&base[from_i..i], &other[from_j..j]);
+        steps.extend(span.into_iter().map(|step| match step {
+            Step::Pair(a, b) => Step::Pair(a + from_i, b + from_j),
+            Step::OnlyBase(a) => Step::OnlyBase(a + from_i),
+            Step::OnlyOther(b) => Step::OnlyOther(b + from_j),
+        }));
+        if i < n {
+            steps.push(Step::Pair(i, j));
+        }
+        (from_i, from_j) = (i + 1, j + 1);
+    }
+    steps
+}
+
+/// Maximum-weight common subsequence of two stretches of lines. Pairs are
+/// considered near identical-line offsets and the main diagonal, or
+/// everywhere when no line is identical.
+fn align_span(base: &[Line<'_>], other: &[Line<'_>]) -> Vec<Step> {
+    let (n, m) = (base.len(), other.len());
+    if n == 0 || m == 0 {
+        return (0..n)
+            .map(Step::OnlyBase)
+            .chain((0..m).map(Step::OnlyOther))
+            .collect();
     }
     let offsets = identical_offsets(base, other);
     let band = isize::try_from(OFFSET_BAND).unwrap_or(isize::MAX);
@@ -357,6 +616,81 @@ fn align(base: &[Line<'_>], other: &[Line<'_>]) -> Vec<Step> {
             if i > 0 && j > 0 && near(i - 1, j - 1) {
                 let similarity = base[i - 1].similarity(&other[j - 1]);
                 if similarity >= LINE_MATCH {
+                    best = (score[cell - width - 1] + similarity, 0);
+                }
+            }
+            if i > 0 && score[cell - width] > best.0 {
+                best = (score[cell - width], 1);
+            }
+            if j > 0 && score[cell - 1] > best.0 {
+                best = (score[cell - 1], 2);
+            }
+            score[cell] = best.0;
+            direction[cell] = best.1;
+        }
+    }
+    let mut steps = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (n, m);
+    while i > 0 || j > 0 {
+        match direction[i * width + j] {
+            0 => {
+                steps.push(Step::Pair(i - 1, j - 1));
+                i -= 1;
+                j -= 1;
+            }
+            1 => {
+                steps.push(Step::OnlyBase(i - 1));
+                i -= 1;
+            }
+            _ => {
+                steps.push(Step::OnlyOther(j - 1));
+                j -= 1;
+            }
+        }
+    }
+    steps.reverse();
+    steps
+}
+
+/// Similarity of two unaligned lines between the same aligned neighbors at
+/// or above which [`relaxed_align`] pairs them.
+const RELAXED_MATCH: f32 = 0.3;
+
+/// Whether `cut` is a cut line at least half of whose words (typo-tolerant)
+/// are in `whole`, in order.
+fn cut_inside(cut: &Line<'_>, whole: &Line<'_>) -> bool {
+    if !cut.cut() || cut.words.is_empty() {
+        return false;
+    }
+    let pairs = word_pairs(&word_keys(cut, whole), &word_keys(whole, cut));
+    !pairs.is_empty() && pairs.len() * 2 >= cut.words.len()
+}
+
+/// Order-preserving pairing of two runs of unaligned lines (between the
+/// same aligned lines, or at the same end of the page): pairs need
+/// similarity ≥ [`RELAXED_MATCH`], or are the two parts of a line cut on
+/// opposite sides (see [`complementary`]), which may share no word.
+fn relaxed_align(base: &[Line<'_>], other: &[Line<'_>]) -> Vec<Step> {
+    let (n, m) = (base.len(), other.len());
+    let width = m + 1;
+    let mut score = vec![0.0_f32; (n + 1) * width];
+    let mut direction = vec![0_u8; (n + 1) * width];
+    for i in 0..=n {
+        for j in 0..=m {
+            let cell = i * width + j;
+            if i == 0 && j == 0 {
+                continue;
+            }
+            let mut best = (f32::NEG_INFINITY, 0_u8);
+            if i > 0 && j > 0 {
+                let (b, o) = (&base[i - 1], &other[j - 1]);
+                let mut similarity = b.similarity(o);
+                if similarity < RELAXED_MATCH
+                    && (complementary(b, o).is_some() || cut_inside(b, o) || cut_inside(o, b))
+                {
+                    similarity = RELAXED_MATCH;
+                }
+                if similarity >= RELAXED_MATCH {
                     best = (score[cell - width - 1] + similarity, 0);
                 }
             }
@@ -426,6 +760,9 @@ const fn word_match(a: (u64, u64), b: (u64, u64)) -> u32 {
     }
 }
 
+/// Bonus of a word match right after another in [`word_pairs`].
+const CONTIGUOUS: u32 = 1;
+
 /// Matched word index pairs (ascending) of a fuzzy longest common
 /// subsequence of two word lists (exact matches preferred).
 fn word_pairs(first: &[(u64, u64)], second: &[(u64, u64)]) -> Vec<(usize, usize)> {
@@ -439,33 +776,49 @@ fn word_pairs(first: &[(u64, u64)], second: &[(u64, u64)]) -> Vec<(usize, usize)
     {
         return (0..rows).map(|index| (index, index)).collect();
     }
+    // Two states per cell: the best score of the prefixes ending with the
+    // pair of their last words (`ended`), and the best overall (`best`). A
+    // pair right after another pair earns a bonus, so of equally many
+    // matches the most contiguous wins (a repeated word such as "the" must
+    // not stretch the match block).
     let width = columns + 1;
-    let mut score = vec![0_u32; (rows + 1) * width];
+    let mut ended = vec![0_u32; (rows + 1) * width];
+    let mut best = vec![0_u32; (rows + 1) * width];
     for i in 1..=rows {
         for j in 1..=columns {
             let cell = i * width + j;
+            let diagonal = cell - width - 1;
             let matched = word_match(first[i - 1], second[j - 1]);
-            let pair = if matched > 0 {
-                score[cell - width - 1] + matched
+            ended[cell] = if matched > 0 {
+                matched
+                    + if ended[diagonal] > 0 {
+                        best[diagonal].max(ended[diagonal] + CONTIGUOUS)
+                    } else {
+                        best[diagonal]
+                    }
             } else {
                 0
             };
-            score[cell] = pair.max(score[cell - width]).max(score[cell - 1]);
+            best[cell] = ended[cell].max(best[cell - width]).max(best[cell - 1]);
         }
     }
-    // Traceback preferring a pair whenever it is optimal: of equally good
-    // alignments, the one whose matches sit closest together (a repeated
-    // word must not stretch the match block).
     let mut pairs = Vec::new();
     let (mut i, mut j) = (rows, columns);
+    // Whether the next step back must be the pair ending at (i, j).
+    let mut must_pair = false;
     while i > 0 && j > 0 {
         let cell = i * width + j;
-        let matched = word_match(first[i - 1], second[j - 1]);
-        if matched > 0 && score[cell] == score[cell - width - 1] + matched {
+        let diagonal = cell - width - 1;
+        if must_pair || (ended[cell] > 0 && ended[cell] == best[cell]) {
             pairs.push((i - 1, j - 1));
+            let matched = word_match(first[i - 1], second[j - 1]);
+            // Continue with the pair before when the bonus was used.
+            must_pair = ended[diagonal] > 0
+                && ended[cell] == matched + ended[diagonal] + CONTIGUOUS
+                && ended[diagonal] + CONTIGUOUS > best[diagonal];
             i -= 1;
             j -= 1;
-        } else if score[cell] == score[cell - width] {
+        } else if best[cell] == best[cell - width] {
             i -= 1;
         } else {
             j -= 1;
@@ -482,14 +835,98 @@ fn mean_confidence(words: &[OcrWord]) -> f32 {
     words.iter().map(|word| word.confidence).sum::<f32>() / ratio(words.len(), 1)
 }
 
-/// Chooses between the unmatched starts (or ends) of two merged lines: the
-/// one with more words (the other line was cut there), unless only the other
-/// is confidently read; ties go to `a` when `prefer_a`. Returns whether `a`
-/// won.
-fn pick_edge(a: &[OcrWord], b: &[OcrWord], prefer_a: bool) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return b.is_empty();
+/// Letters and digits of `words`: how much of a line they cover, whatever
+/// the tokenization (a garbled reading splits one word into several tokens).
+fn span(words: &[OcrWord]) -> usize {
+    words
+        .iter()
+        .map(|word| word.text.chars().filter(|c| c.is_alphanumeric()).count())
+        .sum()
+}
+
+/// Whether the words `run` of `full` between two matched words are an extra
+/// reading (a stray mark read as "2") that more shots read nothing for: the
+/// words around the place in `empty` (where its next word is `next`) carry
+/// at least two votes more than the run, and `empty` has no hole (where
+/// nothing may simply be unseen).
+fn outvoted_extra(
+    (full, run): (&Line<'_>, std::ops::Range<usize>),
+    (empty, next): (&Line<'_>, usize),
+) -> bool {
+    if empty.hole || next == 0 || next >= empty.words.len() {
+        return false;
     }
+    let around = empty.votes(next - 1).min(empty.votes(next));
+    let extra = run.map(|index| full.votes(index)).max().unwrap_or(0);
+    around >= extra.saturating_add(2)
+}
+
+/// Mean votes of words `range` of `line`.
+fn mean_votes(line: &Line<'_>, range: std::ops::Range<usize>) -> f32 {
+    if range.is_empty() {
+        return 0.0;
+    }
+    let count = range.len();
+    let total: u32 = range.map(|index| u32::from(line.votes(index))).sum();
+    ratio(usize::try_from(total).unwrap_or(usize::MAX), count)
+}
+
+/// Chooses between two non-empty readings of the same stretch of a line
+/// that do not align word by word (e.g. "practical" and "ll wheal"): the
+/// clearly more plausible run (by more than [`PLAUSIBILITY_MARGIN`]), then
+/// the one more shots agree on, then the more confident one; ties go to `x`
+/// when `prefer_x`. Returns whether `x` won.
+fn pick_run(
+    (x, run_x): (&Line<'_>, std::ops::Range<usize>),
+    (y, run_y): (&Line<'_>, std::ops::Range<usize>),
+    prefer_x: bool,
+) -> bool {
+    let (words_x, words_y) = (&x.words[run_x.clone()], &y.words[run_y.clone()]);
+    let (score_x, score_y) = (run_plausibility(words_x), run_plausibility(words_y));
+    if (score_x - score_y).abs() > PLAUSIBILITY_MARGIN {
+        return score_x > score_y;
+    }
+    let (votes_x, votes_y) = (mean_votes(x, run_x), mean_votes(y, run_y));
+    if (votes_x - votes_y).abs() >= 0.5 {
+        return votes_x > votes_y;
+    }
+    let (confidence_x, confidence_y) = (mean_confidence(words_x), mean_confidence(words_y));
+    if (confidence_x - confidence_y).abs() > f32::EPSILON {
+        return confidence_x > confidence_y;
+    }
+    prefer_x
+}
+
+/// Chooses between the unmatched starts (`at_start`) or ends of two merged
+/// lines. Returns whether `x` won.
+///
+/// An empty side loses (its reading did not see that part). Otherwise a
+/// reading not cut there (it saw the line's edge) wins over one that is (a
+/// hand or the frame hid the rest), then a confidently read side over one
+/// that is not, then a clearly longer side (by letters, see
+/// [`EDGE_SPAN_SLACK`]: the other reading was cut there without being
+/// flagged); sides of about the same length are two readings of the same
+/// words and [`pick_run`] decides. Word counts are not compared: a garbled
+/// reading often splits one word into several tokens ("fhe J nities" for
+/// "opportunities").
+fn pick_edge(
+    (x, edge_x): (&Line<'_>, std::ops::Range<usize>),
+    (y, edge_y): (&Line<'_>, std::ops::Range<usize>),
+    at_start: bool,
+    prefer_x: bool,
+) -> bool {
+    if edge_x.is_empty() || edge_y.is_empty() {
+        return edge_y.is_empty();
+    }
+    let (cut_x, cut_y) = if at_start {
+        (x.cut_start, y.cut_start)
+    } else {
+        (x.cut_end, y.cut_end)
+    };
+    if cut_x != cut_y {
+        return cut_y;
+    }
+    let (a, b) = (&x.words[edge_x.clone()], &y.words[edge_y.clone()]);
     let (good_a, good_b) = (
         mean_confidence(a) >= EDGE_MIN_CONFIDENCE,
         mean_confidence(b) >= EDGE_MIN_CONFIDENCE,
@@ -497,11 +934,12 @@ fn pick_edge(a: &[OcrWord], b: &[OcrWord], prefer_a: bool) -> bool {
     if good_a != good_b {
         return good_a;
     }
-    match a.len().cmp(&b.len()) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => prefer_a,
+    let (span_a, span_b) = (span(a), span(b));
+    let (short, long) = (span_a.min(span_b), span_a.max(span_b));
+    if long >= short * 3 / 2 + EDGE_SPAN_SLACK {
+        return span_a > span_b;
     }
+    pick_run((x, edge_x), (y, edge_y), prefer_x)
 }
 
 /// A line being spliced from two readings `x` and `y`.
@@ -511,6 +949,8 @@ struct Builder {
     /// Words taken from `x` and from `y`.
     counts: (usize, usize),
     prefer_x: bool,
+    /// Whether the spliced line is still cut at its start and end.
+    cut: (bool, bool),
 }
 
 impl Builder {
@@ -520,6 +960,7 @@ impl Builder {
             tallies: Vec::with_capacity(capacity),
             counts: (0, 0),
             prefer_x,
+            cut: (false, false),
         }
     }
 
@@ -557,7 +998,8 @@ impl Builder {
 
     /// Fills the gap between two matched words: equally long gaps are voted
     /// word by word; a word missing on one side was more likely dropped than
-    /// invented on the other; otherwise the clearly more plausible run wins.
+    /// invented on the other, unless more shots read nothing there (see
+    /// [`outvoted_extra`]); otherwise [`pick_run`] decides.
     fn gap(
         &mut self,
         (x, gap_x): (&Line<'_>, std::ops::Range<usize>),
@@ -567,18 +1009,21 @@ impl Builder {
             self.vote_run((x, gap_x.start), (y, gap_y.start), gap_x.len());
             return;
         }
+        if gap_x.is_empty() && gap_y.is_empty() {
+            return;
+        }
         let use_x = if gap_x.is_empty() || gap_y.is_empty() {
+            let (full, run, empty, gap) = if gap_x.is_empty() {
+                (y, gap_y.clone(), x, gap_x.start)
+            } else {
+                (x, gap_x.clone(), y, gap_y.start)
+            };
+            if outvoted_extra((full, run), (empty, gap)) {
+                return;
+            }
             !gap_x.is_empty()
         } else {
-            let (score_x, score_y) = (
-                run_plausibility(&x.words[gap_x.clone()]),
-                run_plausibility(&y.words[gap_y.clone()]),
-            );
-            if (score_x - score_y).abs() > PLAUSIBILITY_MARGIN {
-                score_x > score_y
-            } else {
-                self.prefer_x
-            }
+            pick_run((x, gap_x.clone()), (y, gap_y.clone()), self.prefer_x)
         };
         if use_x {
             self.take(x, gap_x, true);
@@ -587,23 +1032,39 @@ impl Builder {
         }
     }
 
-    /// Fills an unmatched start or end: voted word by word when equally
-    /// long, else the side [`pick_edge`] chooses (the other line was cut).
+    /// Fills an unmatched start (`at_start`) or end: voted word by word
+    /// when equally long (and then cut only when both readings are), else
+    /// the side [`pick_edge`] chooses, with its cut flag.
     fn edge(
         &mut self,
         (x, edge_x): (&Line<'_>, std::ops::Range<usize>),
         (y, edge_y): (&Line<'_>, std::ops::Range<usize>),
+        at_start: bool,
     ) {
-        if edge_x.len() == edge_y.len() {
+        let (cut_x, cut_y) = if at_start {
+            (x.cut_start, y.cut_start)
+        } else {
+            (x.cut_end, y.cut_end)
+        };
+        let cut = if edge_x.len() == edge_y.len() {
             self.vote_run((x, edge_x.start), (y, edge_y.start), edge_x.len());
+            cut_x && cut_y
         } else if pick_edge(
-            &x.words[edge_x.clone()],
-            &y.words[edge_y.clone()],
+            (x, edge_x.clone()),
+            (y, edge_y.clone()),
+            at_start,
             self.prefer_x,
         ) {
             self.take(x, edge_x, true);
+            cut_x
         } else {
             self.take(y, edge_y, false);
+            cut_y
+        };
+        if at_start {
+            self.cut.0 = cut;
+        } else {
+            self.cut.1 = cut;
         }
     }
 }
@@ -612,10 +1073,16 @@ impl Builder {
 /// share fewer than [`MERGE_MIN_WORDS`] words or the shared words are not
 /// one dense block.
 fn splice<'a>(x: &Line<'a>, y: &Line<'a>) -> Option<Line<'a>> {
+    if let Some(x_left) = complementary(x, y) {
+        return Some(join(x, y, x_left));
+    }
     let pairs = word_pairs(&word_keys(x, y), &word_keys(y, x));
     let (&(p0, q0), &(p1, q1)) = (pairs.first()?, pairs.last()?);
     let span = (p1 - p0 + 1).max(q1 - q0 + 1);
-    if pairs.len() < MERGE_MIN_WORDS || pairs.len() * 5 < span * 3 {
+    // A line with a hole matches the full line's words on both sides of the
+    // hole only: its matches are not one dense block.
+    let dense = x.hole || y.hole || pairs.len() * 5 >= span * 3;
+    if pairs.len() < MERGE_MIN_WORDS || !dense {
         return None;
     }
     let prefer_x = if x.layout_suspect == y.layout_suspect {
@@ -624,14 +1091,18 @@ fn splice<'a>(x: &Line<'a>, y: &Line<'a>) -> Option<Line<'a>> {
         y.layout_suspect
     };
     let mut builder = Builder::new(x.words.len().max(y.words.len()) + 2, prefer_x);
-    builder.edge((x, 0..p0), (y, 0..q0));
+    builder.edge((x, 0..p0), (y, 0..q0), true);
     for (k, &(p, q)) in pairs.iter().enumerate() {
         builder.vote(x, p, y, q);
         if let Some(&(next_p, next_q)) = pairs.get(k + 1) {
             builder.gap((x, p + 1..next_p), (y, q + 1..next_q));
         }
     }
-    builder.edge((x, p1 + 1..x.words.len()), (y, q1 + 1..y.words.len()));
+    builder.edge(
+        (x, p1 + 1..x.words.len()),
+        (y, q1 + 1..y.words.len()),
+        false,
+    );
     let (from_x, from_y) = builder.counts;
     let (source, index) = if from_x >= from_y {
         (x.source, x.index)
@@ -639,13 +1110,138 @@ fn splice<'a>(x: &Line<'a>, y: &Line<'a>) -> Option<Line<'a>> {
         (y.source, y.index)
     };
     Some(Line::new(
-        source,
-        index,
-        x.confidence.max(y.confidence),
+        Origin {
+            source,
+            index,
+            confidence: x.confidence.max(y.confidence),
+            layout_suspect: x.layout_suspect && y.layout_suspect,
+            cut_start: builder.cut.0,
+            cut_end: builder.cut.1,
+            hole: x.hole && y.hole,
+            readings: merged_readings(x, y),
+        },
         Cow::Owned(builder.words),
         builder.tallies,
-        x.layout_suspect && y.layout_suspect,
     ))
+}
+
+/// The left part of a line joined to its right part (see
+/// [`complementary`]): poorly read fragments at the cuts are dropped, and
+/// the words both saw (the longest run ending the left part that, word for
+/// word, starts the right part) are voted on once.
+fn join<'a>(x: &Line<'a>, y: &Line<'a>, x_left: bool) -> Line<'a> {
+    let (left, right) = if x_left { (x, y) } else { (y, x) };
+    let (left_end, right_start, overlap) = join_point(left, right);
+    let mut builder = Builder::new(left.words.len() + right.words.len(), x_left);
+    builder.take(left, 0..left_end - overlap, x_left);
+    for t in 0..overlap {
+        if x_left {
+            builder.vote(left, left_end - overlap + t, right, right_start + t);
+        } else {
+            builder.vote(right, right_start + t, left, left_end - overlap + t);
+        }
+    }
+    builder.take(right, right_start + overlap..right.words.len(), !x_left);
+    let source = if left_end >= right.words.len() - right_start {
+        left
+    } else {
+        right
+    };
+    Line::new(
+        Origin {
+            source: source.source,
+            index: source.index,
+            confidence: x.confidence.max(y.confidence),
+            layout_suspect: x.layout_suspect && y.layout_suspect,
+            cut_start: left.cut_start,
+            cut_end: right.cut_end,
+            hole: x.hole || y.hole,
+            readings: merged_readings(x, y),
+        },
+        Cow::Owned(builder.words),
+        builder.tallies,
+    )
+}
+
+/// Where the left part of a line meets its right part: `(end of the left
+/// part, start of the right part, words both read)`. The words both read
+/// are the longest run ending the left part that, word for word
+/// (typo-tolerant), starts the right part; a word at either cut may be a
+/// fragment of a word straddling it (the visible start of a word the right
+/// part reads whole, the visible end of one the left part reads whole, or
+/// any poorly read word) and is then left out. Without any shared word only
+/// poorly read edge words are left out.
+fn join_point(left: &Line<'_>, right: &Line<'_>) -> (usize, usize, usize) {
+    let (left_keys, right_keys) = (word_keys(left, right), word_keys(right, left));
+    let (n, m) = (left.words.len(), right.words.len());
+    let poor = |word: &OcrWord| word.confidence < EDGE_MIN_CONFIDENCE;
+    let normal = |word: &OcrWord| crate::text::normalize_token(&word.text);
+    // Typo-tolerant matches only for longer words: two short words
+    // sharing half their letters are often different words.
+    let same = |a: (u64, u64), b: (u64, u64)| match word_match(a, b) {
+        0 => false,
+        10 => true,
+        _ => a.1 >> 58 >= JOIN_FUZZY_MIN_LETTERS,
+    };
+    let overlap = |end: usize, start: usize| {
+        (1..=end.min(m - start))
+            .rev()
+            .find(|&length| {
+                (0..length).all(|t| same(left_keys[end - length + t], right_keys[start + t]))
+            })
+            .unwrap_or(0)
+    };
+    let mut best = (n, 0, overlap(n, 0));
+    for (end, start) in [(n.saturating_sub(1), 0), (n, 1), (n.saturating_sub(1), 1)] {
+        if start > m || end == 0 {
+            continue;
+        }
+        let length = overlap(end, start);
+        if length == 0 || length <= best.2 {
+            continue;
+        }
+        // A left-out left word is the start of the word after the shared
+        // ones; a left-out right word the end of the word before them.
+        let left_ok = end == n || {
+            let dropped = &left.words[end];
+            poor(dropped)
+                || right.words.get(start + length).is_some_and(|word| {
+                    let (fragment, whole) = (normal(dropped), normal(word));
+                    !fragment.is_empty() && whole.starts_with(&fragment)
+                })
+        };
+        let right_ok = start == 0 || {
+            let dropped = &right.words[0];
+            poor(dropped)
+                || (end - length)
+                    .checked_sub(1)
+                    .and_then(|index| left.words.get(index))
+                    .is_some_and(|word| {
+                        let (fragment, whole) = (normal(dropped), normal(word));
+                        !fragment.is_empty() && whole.ends_with(&fragment)
+                    })
+        };
+        if left_ok && right_ok {
+            best = (end, start, length);
+        }
+    }
+    if best.2 == 0 {
+        let end = n - usize::from(left.words.last().is_some_and(poor));
+        let start = usize::from(right.words.first().is_some_and(poor));
+        return (end, start.min(m), 0);
+    }
+    best
+}
+
+/// The union of two ascending reading lists.
+fn merged_readings(a: &Line<'_>, b: &Line<'_>) -> Vec<LineRef> {
+    let (a, b) = (a.readings(), b.readings());
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(&a);
+    out.extend_from_slice(&b);
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Mean word plausibility of a run of words.
@@ -690,11 +1286,10 @@ fn beats(a: &Candidate, b: &Candidate) -> bool {
 /// `x`'s main reading.
 fn vote(x: &Line<'_>, p: usize, y: &Line<'_>, q: usize, prefer_x: bool) -> (OcrWord, Tally, bool) {
     // Fast path: the same reading on both sides and no competing readings.
-    let (tally_x, tally_y) = (x.tally(p), y.tally(q));
     if x.hashes()[p] != 0
         && x.hashes()[p] == y.hashes()[q]
-        && tally_x.runner_up.is_none()
-        && tally_y.runner_up.is_none()
+        && x.runner_up(p).is_none()
+        && y.runner_up(q).is_none()
     {
         let (word_x, word_y) = (&x.words[p], &y.words[q]);
         let take_x = match word_x.confidence.total_cmp(&word_y.confidence) {
@@ -703,7 +1298,7 @@ fn vote(x: &Line<'_>, p: usize, y: &Line<'_>, q: usize, prefer_x: bool) -> (OcrW
             std::cmp::Ordering::Equal => prefer_x,
         };
         let tally = Tally {
-            votes: tally_x.votes.saturating_add(tally_y.votes),
+            votes: x.votes(p).saturating_add(y.votes(q)),
             runner_up: None,
         };
         return if take_x {
@@ -740,10 +1335,10 @@ fn vote(x: &Line<'_>, p: usize, y: &Line<'_>, q: usize, prefer_x: bool) -> (OcrW
         ((y, q, false), (x, p, true))
     };
     for (line, index, is_x) in [first, second] {
-        add(&line.words[index], line.tally(index).votes, is_x);
+        add(&line.words[index], line.votes(index), is_x);
     }
     for (line, index, _) in [first, second] {
-        if let Some((word, votes)) = line.tally(index).runner_up.as_deref() {
+        if let Some((word, votes)) = line.runner_up(index) {
             add(word, *votes, false);
         }
     }
@@ -770,11 +1365,20 @@ fn vote(x: &Line<'_>, p: usize, y: &Line<'_>, q: usize, prefer_x: bool) -> (OcrW
     (winner.word, tally, winner.from_x)
 }
 
-/// The better of two whole readings of one line: a non-suspect reading over
-/// a suspect one, then the more plausible, then the more confident (ties keep
-/// `current`). Identical readings add up their votes.
+/// The better of two whole readings of one line: a full reading over a
+/// shorter cut one, then a non-suspect reading over a suspect one, then the
+/// more plausible, then the more confident (ties keep `current`). Identical
+/// readings add up their votes.
 fn better<'a>(current: Line<'a>, candidate: Line<'a>) -> Line<'a> {
-    let candidate_wins = if current.key == candidate.key {
+    let candidate_wins = if current.cut() != candidate.cut()
+        && (if current.cut() {
+            current.span() <= candidate.span()
+        } else {
+            candidate.span() <= current.span()
+        }) {
+        // A shorter cut reading never replaces a full one.
+        current.cut()
+    } else if current.key == candidate.key {
         // Same words: only the layout flag and confidence can differ.
         match (current.layout_suspect, candidate.layout_suspect) {
             (true, false) => true,
@@ -796,23 +1400,30 @@ fn better<'a>(current: Line<'a>, candidate: Line<'a>) -> Line<'a> {
         (current, candidate)
     };
     if winner.key == loser.key && winner.words.len() == loser.words.len() {
-        let mut tallies = Vec::with_capacity(winner.words.len());
-        winner.extend_tallies(&mut tallies, 0..winner.words.len());
-        for (index, tally) in tallies.iter_mut().enumerate() {
-            tally.votes = tally.votes.saturating_add(loser.tally(index).votes);
+        winner.hole &= loser.hole;
+        if winner.tallies.is_empty() && loser.tallies.is_empty() {
+            winner.votes = winner.votes.saturating_add(loser.votes);
+        } else {
+            let mut tallies = Vec::with_capacity(winner.words.len());
+            winner.extend_tallies(&mut tallies, 0..winner.words.len());
+            for (index, tally) in tallies.iter_mut().enumerate() {
+                tally.votes = tally.votes.saturating_add(loser.votes(index));
+            }
+            winner.tallies = tallies;
         }
-        winner.tallies = tallies;
     }
+    winner.readings = merged_readings(&winner, &loser);
     winner
 }
 
 /// Merges two readings of one line: word by word when they share words,
 /// else the better one (see [`better`]). When exactly one reading has a
-/// layout problem (holes, mixed rows) and the other is about as long (a
-/// shorter one is a cut line and is spliced as usual), the other is kept
-/// whole unless the splice is at least two words longer (complementary
-/// left/right crops): words spliced from a mixed-up line (page curl joins
-/// halves of two lines, all real words) would only spoil it.
+/// layout problem (holes, mixed rows) and the other covers about as much of
+/// the line (by letters: a garbled reading may have more tokens; a shorter
+/// one is a cut line and is spliced as usual), the other is kept whole
+/// unless the splice is clearly longer (complementary left/right crops):
+/// words spliced from a mixed-up line (page curl joins halves of two lines,
+/// all real words) would only spoil it.
 fn merge_pair<'a>(current: Line<'a>, candidate: Line<'a>) -> Line<'a> {
     if current.key == candidate.key {
         return better(current, candidate);
@@ -823,10 +1434,15 @@ fn merge_pair<'a>(current: Line<'a>, candidate: Line<'a>) -> Line<'a> {
         } else {
             (&current, &candidate)
         };
-        if clean.words.len() + 1 >= broken.words.len() {
-            let clean_words = clean.words.len();
+        let clean_span = clean.span();
+        if clean_span + EDGE_SPAN_SLACK * 2 >= broken.span() {
             return match splice(&current, &candidate) {
-                Some(spliced) if spliced.words.len() >= clean_words + 2 => spliced,
+                Some(spliced)
+                    if spliced.span() >= clean_span + 3 * EDGE_SPAN_SLACK
+                        && spliced.words.len() >= clean.words.len() + 2 =>
+                {
+                    spliced
+                }
                 _ => better(current, candidate),
             };
         }
@@ -855,6 +1471,26 @@ fn flush<'a>(out: &mut Vec<Line<'a>>, base: Vec<Line<'a>>, other: Vec<Line<'a>>,
         out.extend(base);
     } else if base.is_empty() {
         insert(out, other);
+    } else if base.iter().chain(&other).any(Line::cut) {
+        // Hands hid different parts of the page in each shot: lines of one
+        // run may be missing from the other, and the parts of a line cut on
+        // opposite sides may share no word. Pair them in order where they
+        // may be one line, keep the rest of the fused lines and insert the
+        // rest of the shot's.
+        let steps = relaxed_align(&base, &other);
+        let mut base: Vec<Option<Line<'a>>> = base.into_iter().map(Some).collect();
+        let mut other: Vec<Option<Line<'a>>> = other.into_iter().map(Some).collect();
+        for step in steps {
+            match step {
+                Step::Pair(i, j) => {
+                    if let (Some(b), Some(o)) = (base[i].take(), other[j].take()) {
+                        out.push(merge_pair(b, o));
+                    }
+                }
+                Step::OnlyBase(i) => out.extend(base[i].take()),
+                Step::OnlyOther(j) => out.extend(other[j].take().filter(Line::insertable)),
+            }
+        }
     } else if base.len() == other.len() {
         out.extend(base.into_iter().zip(other).map(|(b, o)| merge_pair(b, o)));
     } else {
@@ -931,9 +1567,142 @@ fn merge<'a>(fused: Vec<Line<'a>>, other: Vec<Line<'a>>) -> Merged<'a> {
     Ok(out)
 }
 
-fn lines_of(observation: &Observation) -> Vec<Line<'_>> {
-    (0..observation.body.len())
-        .map(|index| Line::of(observation, index))
+/// The lines of `observation`; `hashes`: its words' normalized hashes (all
+/// lines in order), when known.
+///
+/// Pieces of one printed line that OCR read as separate lines on either side
+/// of a hand are joined first (see [`line_pieces`]); the joined line has a
+/// [`hole`](Line::hole) where the hand was.
+fn lines_of<'a>(observation: &'a Observation, hashes: Option<&[u64]>) -> Vec<Line<'a>> {
+    let body = &observation.body;
+    let mut starts = Vec::with_capacity(body.len() + 1);
+    let mut start = 0;
+    for line in body {
+        starts.push(start);
+        start += line.words.len();
+    }
+    starts.push(start);
+    let line_hashes = |index: usize| hashes.and_then(|h| h.get(starts[index]..starts[index + 1]));
+    let pieces = line_pieces(body);
+    let mut out = Vec::with_capacity(body.len());
+    for (index, chain) in pieces.iter().enumerate() {
+        match chain.as_slice() {
+            [] => {}
+            [only] => out.push(Line::of(observation, *only, line_hashes(*only))),
+            chain => out.push(joined(observation, chain, hashes, &starts, index)),
+        }
+    }
+    out
+}
+
+/// Joins pieces `chain` (indices into the body, left to right) of one
+/// printed line into a line with a hole.
+/// `hashes`: the observation's word hashes (all lines), `starts`: where
+/// each line's words start in them.
+fn joined<'a>(
+    observation: &'a Observation,
+    chain: &[usize],
+    hashes: Option<&[u64]>,
+    starts: &[usize],
+    head: usize,
+) -> Line<'a> {
+    let body = &observation.body;
+    let mut words = Vec::new();
+    let mut all_hashes: Option<Vec<u64>> = hashes.map(|_| Vec::new());
+    for &piece in chain {
+        words.extend_from_slice(&body[piece].words);
+        let piece_hashes = hashes.and_then(|h| h.get(starts[piece]..starts[piece + 1]));
+        match (all_hashes.as_mut(), piece_hashes) {
+            (Some(out), Some(piece_hashes)) => out.extend_from_slice(piece_hashes),
+            _ => all_hashes = None,
+        }
+    }
+    let (first, last) = (&body[chain[0]], &body[chain[chain.len() - 1]]);
+    let mut readings: Vec<LineRef> = chain
+        .iter()
+        .map(|&piece| LineRef {
+            observation: observation.id,
+            line: u32::try_from(piece).unwrap_or(u32::MAX),
+        })
+        .collect();
+    readings.sort_unstable();
+    let confidence = chain
+        .iter()
+        .map(|&piece| body[piece].confidence)
+        .fold(f32::INFINITY, f32::min);
+    Line::hashed(
+        Origin {
+            source: observation.id,
+            index: head,
+            confidence,
+            layout_suspect: chain.iter().all(|&piece| body[piece].layout_suspect),
+            cut_start: first.cut_start,
+            cut_end: last.cut_end,
+            hole: true,
+            readings,
+        },
+        Cow::Owned(words),
+        Vec::new(),
+        all_hashes.as_deref(),
+    )
+}
+
+/// Per body line in order: the pieces (indices, left to right) of the
+/// printed line it starts, or nothing when it continues one started
+/// earlier, or just itself.
+///
+/// A line cut at its end and a line cut at its start on the same row
+/// (vertically overlapping by at least half the lower line's height) and
+/// to its right are the left and right parts of one printed line a hand
+/// covered the middle of; chains of such parts form one line, headed by
+/// the leftmost part.
+fn line_pieces(body: &[OcrLine]) -> Vec<Vec<usize>> {
+    let same_row = |a: &OcrLine, b: &OcrLine| {
+        let overlap = a.bbox.bottom.min(b.bbox.bottom) - a.bbox.top.max(b.bbox.top);
+        let height = a.bbox.height().min(b.bbox.height()).max(1);
+        overlap * 2 >= height
+    };
+    // Right partner of each piece cut at its end: the nearest piece cut at
+    // its start on its row to its right.
+    let mut right: Vec<Option<usize>> = vec![None; body.len()];
+    let mut has_left = vec![false; body.len()];
+    for (index, line) in body.iter().enumerate() {
+        if !line.cut_end || line.words.is_empty() {
+            continue;
+        }
+        let partner = body
+            .iter()
+            .enumerate()
+            .filter(|&(other, piece)| {
+                other != index
+                    && !has_left[other]
+                    && piece.cut_start
+                    && !piece.words.is_empty()
+                    && piece.bbox.left >= line.bbox.right - line.bbox.height()
+                    && same_row(line, piece)
+            })
+            .min_by_key(|(_, piece)| piece.bbox.left);
+        if let Some((other, _)) = partner {
+            right[index] = Some(other);
+            has_left[other] = true;
+        }
+    }
+    (0..body.len())
+        .map(|index| {
+            if has_left[index] {
+                return Vec::new();
+            }
+            let mut chain = vec![index];
+            let mut current = index;
+            while let Some(next) = right[current] {
+                if chain.contains(&next) {
+                    break;
+                }
+                chain.push(next);
+                current = next;
+            }
+            chain
+        })
         .collect()
 }
 
@@ -945,21 +1714,33 @@ fn lines_of(observation: &Observation) -> Vec<Line<'_>> {
 /// Returns no lines when `base` is not a member.
 #[must_use]
 pub fn fuse(members: &[&Observation], base: ObservationId) -> Vec<FusedLine> {
-    let Some(base_observation) = members.iter().find(|obs| obs.id == base) else {
+    fuse_hashed(members, base, &[])
+}
+
+/// [`fuse`] with each member's word hashes
+/// ([`Fingerprint::word_hashes`](crate::Fingerprint::word_hashes), same
+/// order as `members`; empty: compute them).
+pub fn fuse_hashed(
+    members: &[&Observation],
+    base: ObservationId,
+    hashes: &[&[u64]],
+) -> Vec<FusedLine> {
+    let hashes_of = |index: usize| hashes.get(index).copied();
+    let Some(base_index) = members.iter().position(|obs| obs.id == base) else {
         return Vec::new();
     };
-    let mut others: Vec<&Observation> = members
-        .iter()
-        .copied()
-        .filter(|obs| obs.id != base)
-        .collect();
-    others.sort_by(|a, b| {
-        b.quality_score
-            .total_cmp(&a.quality_score)
-            .then(a.id.cmp(&b.id))
+    let mut others: Vec<usize> = (0..members.len()).filter(|i| *i != base_index).collect();
+    others.sort_by(|&a, &b| {
+        members[b]
+            .quality_score
+            .total_cmp(&members[a].quality_score)
+            .then(members[a].id.cmp(&members[b].id))
     });
-    let mut fused = lines_of(base_observation);
-    let mut pending: Vec<Vec<Line<'_>>> = others.into_iter().map(lines_of).collect();
+    let mut fused = lines_of(members[base_index], hashes_of(base_index));
+    let mut pending: Vec<Vec<Line<'_>>> = others
+        .into_iter()
+        .map(|index| lines_of(members[index], hashes_of(index)))
+        .collect();
     while !pending.is_empty() {
         let before = pending.len();
         let mut deferred = Vec::new();
@@ -981,10 +1762,13 @@ pub fn fuse(members: &[&Observation], base: ObservationId) -> Vec<FusedLine> {
         }
         pending = deferred;
     }
-    fused
+    let lines: Vec<FusedLine> = fused
         .into_iter()
         .map(|line| {
-            let assessment = line.assessment();
+            let mut assessment = line.assessment();
+            if assessment.suspect && confirmed(&line, &assessment, members) {
+                assessment.suspect = false;
+            }
             FusedLine {
                 text: line.text(),
                 confidence: line.confidence,
@@ -992,8 +1776,243 @@ pub fn fuse(members: &[&Observation], base: ObservationId) -> Vec<FusedLine> {
                 source_line: u32::try_from(line.index).unwrap_or(u32::MAX),
                 plausibility: assessment.score,
                 suspect: assessment.suspect,
+                cut_start: line.cut_start,
+                // A hole no reading filled: the text goes on unseen after
+                // its left part.
+                cut_end: line.cut_end || line.hole,
+                readings: line.readings().into_owned(),
             }
         })
+        .collect();
+    drop_margin_lines(drop_fragment_lines(lines), members)
+}
+
+/// Most words of a cut line [`drop_fragment_lines`] may drop.
+pub const FRAGMENT_MAX_WORDS: usize = 2;
+
+/// Drops fragments a hand left as lines of their own: a fused line read by a
+/// single shot, cut at an end, of at most [`FRAGMENT_MAX_WORDS`] words, all
+/// of which the line before or after it has (OCR split a word or two at the
+/// hand's edge off the line it belongs to, which other shots read whole).
+fn drop_fragment_lines(lines: Vec<FusedLine>) -> Vec<FusedLine> {
+    let words = |line: &FusedLine| crate::text::normalized_words(&line.text);
+    let keep: Vec<bool> = (0..lines.len())
+        .map(|index| {
+            let line = &lines[index];
+            if line.readings.len() != 1 || !(line.cut_start || line.cut_end) {
+                return true;
+            }
+            let own = words(line);
+            if own.is_empty() || own.len() > FRAGMENT_MAX_WORDS {
+                return true;
+            }
+            let inside = |other: Option<&FusedLine>| {
+                other.is_some_and(|other| {
+                    other.readings.len() > 1 && {
+                        let theirs = words(other);
+                        own.iter().all(|word| theirs.contains(word))
+                    }
+                })
+            };
+            let before = index.checked_sub(1).and_then(|i| lines.get(i));
+            !(inside(before) || inside(lines.get(index + 1)))
+        })
+        .collect();
+    if keep.iter().all(|keep| *keep) {
+        return lines;
+    }
+    lines
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(line, keep)| keep.then_some(line))
+        .collect()
+}
+
+/// Shots that must read a line exactly as fused (and confidently) for it to
+/// count as read correctly whatever its words look like.
+pub const CONSENSUS_SHOTS: usize = 3;
+
+/// Shots that suffice for [`confirmed`] when the line is fairly plausible
+/// (badness at most [`CONSENSUS_MAX_BADNESS`]).
+pub const CONSENSUS_PLAUSIBLE_SHOTS: usize = 2;
+
+/// Most badness ([`bocr_lexicon::LineAssessment::badness`]) of a line two
+/// agreeing shots confirm (names, a footnote digit: yes; junk: no).
+pub const CONSENSUS_MAX_BADNESS: f32 = 0.35;
+
+/// Least line confidence (0-100) of a shot's reading to count towards
+/// consensus.
+pub const CONSENSUS_MIN_CONFIDENCE: f32 = 70.0;
+
+/// Whether shots independently confirm a suspect fused `line`: at least
+/// [`CONSENSUS_SHOTS`] shot readings of it — or [`CONSENSUS_PLAUSIBLE_SHOTS`]
+/// when the line is fairly plausible (`assessment`) — read the same
+/// normalized words (one word may be a character or two off), with
+/// confidence at
+/// least [`CONSENSUS_MIN_CONFIDENCE`], not layout-suspect and not cut (see
+/// [`same_reading`]).
+///
+/// Lexical plausibility flags rare names ("Nazianzus") and footnote digits
+/// on correct text; shots read independently rarely agree on the same
+/// misreading, and the plausibility bound for two keeps two shots that
+/// share a cause (the same curl) from confirming junk.
+fn confirmed(
+    line: &Line<'_>,
+    assessment: &bocr_lexicon::LineAssessment,
+    members: &[&Observation],
+) -> bool {
+    let needed = if assessment.badness <= CONSENSUS_MAX_BADNESS {
+        CONSENSUS_PLAUSIBLE_SHOTS
+    } else {
+        CONSENSUS_SHOTS
+    };
+    if line.cut() || line.readings.len() < needed {
+        return false;
+    }
+    // Cheap bound first: agreeing shots voted for every word but at most
+    // one (the word they may read a character or two off).
+    let weak = (0..line.words.len())
+        .filter(|&index| usize::from(line.votes(index)) < needed)
+        .count();
+    if weak > 1 {
+        return false;
+    }
+    let readings = line.readings();
+    let fused: Vec<u64> = line.hashes().iter().copied().filter(|h| *h != 0).collect();
+    let agreeing = readings
+        .iter()
+        .filter_map(|reading| {
+            let shot = members.iter().find(|o| o.id == reading.observation)?;
+            shot.body.get(usize::try_from(reading.line).ok()?)
+        })
+        .filter(|read| {
+            read.confidence >= CONSENSUS_MIN_CONFIDENCE
+                && !read.layout_suspect
+                && !read.cut_start
+                && !read.cut_end
+        })
+        .filter(|read| same_reading(read, &fused, &line.words))
+        .count();
+    agreeing >= needed
+}
+
+/// Whether a shot's reading `read` of a line has the same normalized words
+/// as the fused line (`hashes`: its words' non-zero normalized hashes;
+/// `words`: its words), all but one word identical and that one at most two
+/// characters off.
+fn same_reading(read: &OcrLine, hashes: &[u64], words: &[OcrWord]) -> bool {
+    let read_words: Vec<(&OcrWord, u64)> = read
+        .words
+        .iter()
+        .filter_map(|word| Some((word, token_hash(&word.text)?)))
+        .collect();
+    if read_words.len() != hashes.len() {
+        return false;
+    }
+    let mut differing = read_words
+        .iter()
+        .zip(hashes)
+        .enumerate()
+        .filter(|(_, ((_, a), b))| a != *b);
+    match (differing.next(), differing.next()) {
+        (None, _) => true,
+        (Some((index, ((word, _), _))), None) => {
+            let fused: Vec<&OcrWord> = words
+                .iter()
+                .filter(|word| token_hash(&word.text).is_some())
+                .collect();
+            fused.get(index).is_some_and(|other| {
+                let length = word.text.chars().count().max(other.text.chars().count());
+                let same = crate::text::edit_similarity(&word.text, &other.text);
+                (1.0 - same) * ratio(length, 1) <= 2.5
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Drops lines a single shot read where at least [`ABSENT_MIN_SHOTS`] other
+/// shots show there is no line: at the page's top or bottom, they saw the
+/// place (inside their page image, not occluded, beyond their own first or
+/// last line) and read nothing there (margin text such as a running footer
+/// one shot took for body text); inside the page, for a suspect or cut line
+/// (a garbled extra line from a curl or hand), they read the lines on
+/// either side less than [`INTERIOR_ROOM`] pitches apart, the place not
+/// occluded. Shots of unknown page size give no evidence.
+fn drop_margin_lines(lines: Vec<FusedLine>, members: &[&Observation]) -> Vec<FusedLine> {
+    // The one shot a line was read from, if only one.
+    let only = |line: &FusedLine| {
+        let first = line.readings.first()?.observation;
+        line.readings
+            .iter()
+            .all(|reading| reading.observation == first)
+            .then_some(first)
+    };
+    if members.len() <= ABSENT_MIN_SHOTS || lines.iter().all(|line| only(line).is_none()) {
+        return lines;
+    }
+    let frames: Vec<Frame<'_>> = members
+        .iter()
+        .filter_map(|observation| Frame::new(observation, &lines))
+        .collect();
+    if frames.len() <= ABSENT_MIN_SHOTS {
+        return lines;
+    }
+    let keep: Vec<bool> = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let Some(source) = only(line) else {
+                return true;
+            };
+            let u = ratio(index, 1);
+            let doubtful = line.suspect || line.cut_start || line.cut_end;
+            let absent = frames
+                .iter()
+                .filter(|frame| frame.observation.id != source)
+                .filter(|frame| {
+                    let (first, last) = frame.read_range();
+                    let seen = |points: &[(f32, f32)]| {
+                        points
+                            .iter()
+                            .all(|&(u, v)| frame.sight(u, v) == Sight::Seen)
+                    };
+                    if u < first || u > last {
+                        return seen(&[
+                            (u, 0.1),
+                            (u, 0.5),
+                            (u, 0.9),
+                            (u - 0.5, 0.5),
+                            (u + 0.5, 0.5),
+                        ]);
+                    }
+                    // Inside: the shot read the lines on either side one
+                    // line apart, with no room for this one between them.
+                    doubtful
+                        && index > 0
+                        && frame
+                            .line_y(index - 1)
+                            .zip(frame.line_y(index + 1))
+                            .is_some_and(|(above, below)| {
+                                below - above < INTERIOR_ROOM * frame.pitch()
+                            })
+                        && seen(&[(u, 0.5)])
+                })
+                .count();
+            absent < ABSENT_MIN_SHOTS
+        })
+        .collect();
+    if keep.iter().all(|keep| *keep) {
+        return lines;
+    }
+    log::debug!(
+        "ordering.fuse_margin_lines dropped={}",
+        keep.iter().filter(|keep| !**keep).count()
+    );
+    lines
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(line, keep)| keep.then_some(line))
         .collect()
 }
 
@@ -1287,6 +2306,183 @@ mod tests {
         let fused = fuse(&[&a, &b], 1);
         assert_eq!(texts(&fused), [clean, "nobody spoke of the storm"]);
         assert!(fused.iter().all(|line| !line.suspect), "{fused:?}");
+    }
+
+    /// One line read by `words` (text, confidence), optionally
+    /// layout-suspect.
+    fn scored_line(words: &[(&str, f32)], layout_suspect: bool) -> OcrLine {
+        let mut out = line("", 0.0);
+        out.words = words
+            .iter()
+            .map(|(text, confidence)| OcrWord {
+                text: (*text).to_owned(),
+                confidence: *confidence,
+                bbox: BBox::default(),
+            })
+            .collect();
+        out.confidence = words.iter().map(|(_, c)| *c).sum::<f32>() / ratio(words.len().max(1), 1);
+        out.layout_suspect = layout_suspect;
+        out
+    }
+
+    /// Real-device case (page 5 of a recorded book): a garbled reading splits
+    /// one word into several tokens ("fhe J nities" for "opportunities", "ll
+    /// wheal" for "practical"). Counting tokens made the garbled start look
+    /// like the longer (uncut) one and replaced the word every other shot
+    /// read; it must never win, whatever the shot order or base.
+    #[test]
+    fn garbled_tokens_never_replace_a_clean_word() {
+        const FIRST: &str = "opportunities for the Christian Church. The Emperor Constantine, in";
+        const SECOND: &str =
+            "practical problems arising for Christian life in a pagan society were the";
+        let clean = |id: i64, quality: f32| obs(id, quality, &[(FIRST, 92.0), (SECOND, 95.0)]);
+        let mut garbled_start = clean(5, 0.58);
+        garbled_start.body[0] = scored_line(
+            &[
+                ("fhe", 56.0),
+                ("J", 43.0),
+                ("nities", 84.0),
+                ("for", 95.0),
+                ("the", 93.0),
+                ("Chnstian", 75.0),
+                ("Church.", 90.0),
+                ("The", 95.0),
+                ("Emperor", 93.0),
+                ("Constantine.", 90.0),
+                ("in", 95.0),
+            ],
+            true,
+        );
+        let mut garbled_second = clean(6, 0.33);
+        garbled_second.body[1] = scored_line(
+            &[
+                ("ll", 28.0),
+                ("wheal", 60.0),
+                ("problems", 92.0),
+                ("arising", 73.0),
+                ("tor", 82.0),
+                ("Christian", 90.0),
+                ("life", 90.0),
+                ("in", 90.0),
+                ("a", 90.0),
+                ("pagan", 90.0),
+                ("society", 90.0),
+                ("were", 90.0),
+                ("the", 90.0),
+            ],
+            false,
+        );
+        let shots = [
+            clean(1, 0.78),
+            clean(2, 0.8),
+            clean(4, 0.82),
+            garbled_start,
+            garbled_second,
+        ];
+        let all: Vec<&Observation> = shots.iter().collect();
+        for base in [4, 1, 5, 6] {
+            assert_eq!(texts(&fuse(&all, base)), [FIRST, SECOND], "base {base}");
+        }
+        // One clean shot against each garbled one, either as the base.
+        for garbled in &shots[3..] {
+            for base in [1, garbled.id] {
+                assert_eq!(
+                    texts(&fuse(&[&shots[0], garbled], base)),
+                    [FIRST, SECOND],
+                    "garbled {} base {base}",
+                    garbled.id
+                );
+            }
+        }
+    }
+
+    /// Two shots with a hand on opposite sides: the left part of a line (cut
+    /// at its end) and the right part (cut at its start) join into the whole
+    /// line, whether they share words or not; a line cut in both stays cut.
+    #[test]
+    fn hand_cut_parts_join_into_whole_lines() {
+        let cut = |text: &str, start: bool, end: bool| {
+            let mut out = line(text, 90.0);
+            out.cut_start = start;
+            out.cut_end = end;
+            out
+        };
+        let mut left = obs(1, 0.9, &[("the harbor was quiet that morning", 90.0)]);
+        left.body = vec![
+            line("the harbor was quiet that morning", 90.0),
+            cut("and the boats lay still", false, true),
+            cut("nobody spoke of", false, true),
+            cut("came", false, true),
+        ];
+        let mut right = obs(2, 0.8, &[]);
+        right.body = vec![
+            line("the harbor was quiet that morning", 90.0),
+            cut("lay still in the fog", true, false),
+            cut("the storm again", true, false),
+            cut("home", true, false),
+        ];
+        for base in [1, 2] {
+            let fused = fuse(&[&left, &right], base);
+            assert_eq!(
+                texts(&fused),
+                [
+                    "the harbor was quiet that morning",
+                    "and the boats lay still in the fog",
+                    "nobody spoke of the storm again",
+                    "came home"
+                ],
+                "base {base}"
+            );
+            assert!(fused.iter().all(|l| !l.cut_start && !l.cut_end));
+            assert_eq!(
+                fused[1].readings,
+                [
+                    LineRef {
+                        observation: 1,
+                        line: 1
+                    },
+                    LineRef {
+                        observation: 2,
+                        line: 1
+                    }
+                ]
+            );
+        }
+        // Both shots have the hand on the left: the start stays unseen.
+        let mut other = right.clone();
+        other.id = 3;
+        other.still_id = 3;
+        let fused = fuse(&[&right, &other], 2);
+        assert!(fused[1].cut_start && !fused[1].cut_end, "{fused:?}");
+    }
+
+    /// Text the lexicon flags is no longer suspect once enough shots read
+    /// it the same: two when it is fairly plausible (a rare name, a
+    /// footnote digit), three otherwise. One shot alone, two agreeing on
+    /// junk, or layout-suspect readings confirm nothing.
+    #[test]
+    fn agreeing_shots_confirm_flagged_lines() {
+        const FLAGGED: &str = "the keeper walked the long way home to tlie harbor at dusk again";
+        const JUNK: &str = "tl1e rnorning carne s1owly ovcr tbe watcr aud";
+        let lines = [(FLAGGED, 92.0), (JUNK, 85.0)];
+        let shots: Vec<Observation> = (1..=3).map(|id| obs(id, 0.8, &lines)).collect();
+        let alone = fuse(&[&shots[0]], 1);
+        assert!(alone[0].suspect && alone[1].suspect, "{alone:?}");
+        let two = fuse(&[&shots[0], &shots[1]], 1);
+        assert_eq!(
+            !two[0].suspect,
+            alone[0].plausibility >= 1.0 - CONSENSUS_MAX_BADNESS
+        );
+        assert!(two[1].suspect, "junk confirmed by two shots: {two:?}");
+        let three = fuse(&[&shots[0], &shots[1], &shots[2]], 1);
+        assert!(!three[0].suspect && !three[1].suspect, "{three:?}");
+        // Layout-suspect readings do not count.
+        let mut curled = shots;
+        for shot in &mut curled[1..] {
+            shot.body[0].layout_suspect = true;
+        }
+        let refs: Vec<&Observation> = curled.iter().collect();
+        assert!(fuse(&refs, 1)[0].suspect);
     }
 
     #[test]

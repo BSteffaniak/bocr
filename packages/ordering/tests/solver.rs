@@ -24,6 +24,7 @@ fn clean_spec(spreads: bool) -> ScanSpec {
         junk: 0.0,
         one_side: 0.0,
         partial: 0.0,
+        hands: 0.0,
     }
 }
 
@@ -927,6 +928,18 @@ fn confident_different_labels_veto_merges() {
     // A digit confusion (12 <-> 17) with overwhelming text: the same page.
     let c = manual(3, SpreadSide::Single, 3, Some(17), PAGE_A);
     assert_eq!(solve(&[a.clone(), c], &[]).pages().count(), 1);
+    // Several shots read 12 and one, with the same text, reads 40 (a
+    // footnote digit or a margin-pass misread): outvoted, it joins them.
+    let shots: Vec<Observation> = (4..=6)
+        .map(|id| manual(id, SpreadSide::Single, id, Some(12), PAGE_A))
+        .chain(std::iter::once(b.clone()))
+        .collect();
+    let solved = solve(&shots, &[]);
+    assert_eq!(solved.pages().count(), 1);
+    assert_eq!(
+        solved.pages().next().and_then(|page| page.label),
+        Some(PageLabel::arabic(12))
+    );
     // Merge overrides still win.
     let merged = solve(
         &[a, b],

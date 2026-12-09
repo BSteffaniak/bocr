@@ -167,8 +167,110 @@ pub struct FusedLine {
     pub plausibility: f32,
     /// Whether the fused line is probably still misread: implausible words, low confidence,
     /// or (when every shot that contributed it had one) a layout problem such as a hole or
-    /// mixed rows.
+    /// mixed rows. Not suspect, whatever its words look like (rare names, footnote digits),
+    /// when enough shots read it the same, confidently and without layout problems (see
+    /// `bocr_ordering::CONSENSUS_SHOTS`).
     pub suspect: bool,
+    /// Whether the line's text still continues before its first word into an area no shot
+    /// saw (hand, frame edge): its start is missing, not absent.
+    #[serde(default)]
+    pub cut_start: bool,
+    /// Whether the line's text still continues after its last word into an area no shot saw.
+    #[serde(default)]
+    pub cut_end: bool,
+    /// Every shot line this fused line was read from (aligned and merged into it), ascending.
+    #[serde(default)]
+    pub readings: Vec<LineRef>,
+}
+
+impl FusedLine {
+    /// Whether the line is read cleanly and completely: not suspect and not cut at either end.
+    #[must_use]
+    pub const fn is_clean(&self) -> bool {
+        !self.suspect && !self.cut_start && !self.cut_end
+    }
+}
+
+/// One body line of one observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LineRef {
+    /// The observation.
+    pub observation: ObservationId,
+    /// Index of the line within the observation's `body`.
+    pub line: u32,
+}
+
+/// A rectangle in normalized image coordinates: 0-1 of the image's width (`x`) and height
+/// (`y`), origin top left, `x0 <= x1` and `y0 <= y1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NormRect {
+    /// Left edge.
+    pub x0: f32,
+    /// Top edge.
+    pub y0: f32,
+    /// Right edge.
+    pub x1: f32,
+    /// Bottom edge.
+    pub y1: f32,
+}
+
+impl NormRect {
+    /// Width (`x1 - x0`).
+    #[must_use]
+    pub fn width(&self) -> f32 {
+        self.x1 - self.x0
+    }
+
+    /// Height (`y1 - y0`).
+    #[must_use]
+    pub fn height(&self) -> f32 {
+        self.y1 - self.y0
+    }
+
+    /// Area (`width * height`).
+    #[must_use]
+    pub fn area(&self) -> f32 {
+        self.width() * self.height()
+    }
+}
+
+/// Coarse location of unread text on a page, for guidance such as "move your hand off the
+/// left side".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PageRegion {
+    /// Left third of the page width.
+    Left,
+    /// Right third of the page width.
+    Right,
+    /// Top third of the page height.
+    Top,
+    /// Bottom third of the page height.
+    Bottom,
+    /// The middle of the page.
+    Middle,
+}
+
+/// What of one page is still unread, in the frame of its most recent shot.
+///
+/// Computed by `bocr_ordering::page_coverage(page, observations, completeness)`; see there for
+/// exactly what counts as missing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageCoverage {
+    /// Whether the page needs no more shots: its fused text is clean
+    /// (`bocr_ordering::page_text_clean`: lines, at most a stray suspect line, none still cut
+    /// at an end), no place of it that may hold text was hidden in every shot, and its
+    /// completeness (when the caller knows it) is complete.
+    pub done: bool,
+    /// The shot `missing` refers to: the page's most recent shot (highest capture sequence
+    /// number), whose framing matches the live view best.
+    pub reference: ObservationId,
+    /// Areas of the reference shot's page image whose text is not read cleanly by any shot
+    /// yet, normalized by its `page_size`, sorted top to bottom (they may overlap). Empty
+    /// when `done`; also empty when the reference shot has no known page size or read none
+    /// of the page's lines, or when only the completeness estimate is short.
+    pub missing: Vec<NormRect>,
+    /// Where `missing` lies, most area first (empty when nothing is missing).
+    pub where_missing: Vec<PageRegion>,
 }
 
 /// A physical page derived from one or more observations.

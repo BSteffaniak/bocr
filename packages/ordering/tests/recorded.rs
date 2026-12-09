@@ -1,0 +1,302 @@
+//! Real-device sessions (`fixtures/recorded`, not committed: copyrighted
+//! book pages). Skipped when the fixtures are absent.
+
+use std::path::{Path, PathBuf};
+
+use bocr_ocr_models::{
+    HorizontalPosition, MarginPosition, OcrLine, PageLabel, PageReading, PrintedPageNumber,
+};
+use bocr_ordering::{completeness, fuse, page_coverage, solve};
+use bocr_ordering_models::{Observation, SpreadSide};
+
+/// The recorded book directory, if present.
+fn book_dir() -> Option<PathBuf> {
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/recorded/marriage-family-life");
+    dir.join("session-1").is_dir().then_some(dir)
+}
+
+/// Readings of the current pipeline (the lead's replay of the session,
+/// copied to `replayed/session-1`), else the recorded ones.
+fn session_dir(dir: &Path) -> &'static str {
+    if dir.join("replayed/session-1").is_dir() {
+        "replayed/session-1"
+    } else {
+        "session-1"
+    }
+}
+
+/// Observation of shot `trigger` the way the app builds it
+/// (`bocr_mobile_core::overview::to_observation`).
+fn observation(dir: &Path, trigger: u32) -> Option<Observation> {
+    let path = dir.join(format!(
+        "{}/reading-{trigger}-single.json",
+        session_dir(dir)
+    ));
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut recorded: serde_json::Value = serde_json::from_str(&text).expect("reading json");
+    let id = recorded["observation_id"].as_i64().expect("observation id");
+    let side = recorded["side"].as_str().unwrap_or_default().to_owned();
+    let reading: PageReading =
+        serde_json::from_value(recorded["reading"].take()).expect("page reading");
+    Some(Observation {
+        id,
+        seq: u64::try_from(id).unwrap_or(0),
+        session_id: 1,
+        still_id: id,
+        side: match side.as_str() {
+            "Left" => SpreadSide::Left,
+            "Right" => SpreadSide::Right,
+            _ => SpreadSide::Single,
+        },
+        printed_number: reading.printed_number.clone(),
+        header_text: reading.header_text.clone(),
+        body: reading.body().cloned().collect::<Vec<OcrLine>>(),
+        quality_score: reading.quality.score,
+        grade: reading.quality.grade,
+        occluded: reading.occluded.clone(),
+        page_size: (reading.ocr.width, reading.ocr.height),
+    })
+}
+
+/// Every recorded shot of session 1, in trigger order.
+///
+/// The app also takes the fast margin pass's page number when the full
+/// reading has none; in the replay that pass misread shot 11 (page 6) as
+/// "4", which is set here (the readings do not store it).
+fn session(dir: &Path) -> Vec<Observation> {
+    let mut shots: Vec<Observation> = (1..=40)
+        .filter_map(|trigger| observation(dir, trigger))
+        .collect();
+    if session_dir(dir) == "replayed/session-1"
+        && let Some(shot) = shots.iter_mut().find(|o| o.id == 11)
+        && shot.printed_number.is_none()
+    {
+        shot.printed_number = Some(PrintedPageNumber {
+            label: PageLabel::arabic(4),
+            raw: "4".to_owned(),
+            confidence: 0.8,
+            position: MarginPosition::Footer,
+            horizontal: HorizontalPosition::Left,
+        });
+    }
+    shots
+}
+
+/// Word tokens for WER, normalized as `truth/README.txt` says: lowercase,
+/// curly quotes and dashes made ASCII, punctuation stripped at word edges,
+/// single-digit tokens (footnote markers) dropped.
+fn tokens(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|word| {
+            word.chars()
+                .map(|c| match c {
+                    '\u{2018}' | '\u{2019}' => '\'',
+                    '\u{201c}' | '\u{201d}' => '"',
+                    '\u{2013}' | '\u{2014}' => '-',
+                    c => c,
+                })
+                .collect::<String>()
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|word| {
+            !word.is_empty() && !(word.len() == 1 && word.chars().all(|c| c.is_ascii_digit()))
+        })
+        .collect()
+}
+
+/// Word error rate of `hypothesis` against `truth`.
+#[allow(clippy::cast_precision_loss)] // Word counts.
+fn wer(truth: &str, hypothesis: &str) -> f64 {
+    let (t, h) = (tokens(truth), tokens(hypothesis));
+    let mut previous: Vec<usize> = (0..=h.len()).collect();
+    for (i, a) in t.iter().enumerate() {
+        let mut row = vec![i + 1; h.len() + 1];
+        for (j, b) in h.iter().enumerate() {
+            row[j + 1] = (previous[j] + usize::from(a != b))
+                .min(previous[j + 1] + 1)
+                .min(row[j] + 1);
+        }
+        previous = row;
+    }
+    previous[h.len()] as f64 / t.len().max(1) as f64
+}
+
+/// The page's truth text, if typed.
+fn truth(dir: &Path, page: u32) -> Option<String> {
+    std::fs::read_to_string(dir.join(format!("truth/page-{page}.txt"))).ok()
+}
+
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn page_5_fuses_to_the_clean_majority() {
+    let Some(dir) = book_dir() else { return };
+    let shots: Vec<Observation> = (1..=8).filter_map(|t| observation(&dir, t)).collect();
+    assert_eq!(shots.len(), 8);
+    let refs: Vec<&Observation> = shots.iter().collect();
+    let best = shots
+        .iter()
+        .max_by(|a, b| {
+            a.quality_score
+                .total_cmp(&b.quality_score)
+                .then(b.id.cmp(&a.id))
+        })
+        .map(|o| o.id)
+        .unwrap();
+    let fused = fuse(&refs, best);
+    let text: Vec<&str> = fused.iter().map(|line| line.text.as_str()).collect();
+    for line in &fused {
+        println!(
+            "{:>3} {:>2}:{:<3} {}{}",
+            line.confidence.round(),
+            line.source,
+            line.source_line,
+            if line.suspect { "? " } else { "  " },
+            line.text
+        );
+    }
+    let joined = text.join("\n");
+    assert!(
+        text.iter()
+            .any(|l| l.starts_with("opportunities for the Christian Church. The Emperor")),
+        "{joined}"
+    );
+    assert!(
+        text.iter()
+            .any(|l| l.starts_with("practical problems arising for Christian life")),
+        "{joined}"
+    );
+    assert!(!joined.contains("fhe J nities"), "{joined}");
+    assert!(!joined.contains("ll wheal"), "{joined}");
+    // The running footer one shot (of eight) took for body text.
+    assert!(!joined.contains("MARRIAGE AND FAMILY"), "{joined}");
+    if let Some(truth) = truth(&dir, 5) {
+        let fused_wer = wer(&truth, &joined);
+        let shot_wers: Vec<(i64, f64)> = shots
+            .iter()
+            .map(|shot| (shot.id, wer(&truth, &shot.body_text())))
+            .collect();
+        println!("fused WER {fused_wer:.4}; shots {shot_wers:?}");
+        let best_shot = shot_wers.iter().map(|(_, w)| *w).fold(f64::MAX, f64::min);
+        assert!(fused_wer <= best_shot + 0.005, "{fused_wer} vs {best_shot}");
+    }
+}
+
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn session_1_solves_and_reports_coverage() {
+    let Some(dir) = book_dir() else { return };
+    let shots = session(&dir);
+    let book = solve(&shots, &[]);
+    let complete = completeness(&book);
+    for page in book.pages() {
+        let coverage = page_coverage(page, &shots, complete.get(&page.key));
+        println!("  completeness {:?}", complete.get(&page.key));
+        println!(
+            "page {:?} key {} members {:?} lines {} suspect {} done {} reference {} missing {:?} where {:?}",
+            page.label,
+            page.key,
+            page.members,
+            page.lines.len(),
+            page.suspect_lines,
+            coverage.done,
+            coverage.reference,
+            coverage.missing,
+            coverage.where_missing,
+        );
+        for (index, line) in page.lines.iter().enumerate() {
+            if !line.is_clean() {
+                println!(
+                    "    {index} suspect {} cut {}/{} {:?}: {}",
+                    line.suspect,
+                    line.cut_start,
+                    line.cut_end,
+                    line.readings
+                        .iter()
+                        .map(|r| (r.observation, r.line))
+                        .collect::<Vec<_>>(),
+                    line.text
+                );
+            }
+        }
+    }
+    let members = |shot: i64| book.page_of(shot).map(|page| page.members.clone());
+    if session_dir(&dir) == "replayed/session-1" {
+        // A blurry, curled shot reading a footnote digit as its number (5),
+        // a hand shot whose margin pass misread "4" (11) and a heavily
+        // occluded, badly read hand shot (10) join their pages; pages 8 and
+        // 9, sharing phrases, stay apart.
+        assert_eq!(members(1), Some(vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(members(11), Some(vec![10, 11, 12, 13]));
+        assert_eq!(members(14), Some(vec![14, 15]));
+        assert_eq!(members(16), Some(vec![16, 17]));
+        assert_eq!(members(18), Some(vec![18, 19]));
+        // Clean pages are done; their suspect-looking lines (names, a
+        // footnote digit) are confirmed by several shots.
+        for shot in [1, 14] {
+            let page = book.page_of(shot).unwrap();
+            let coverage = page_coverage(page, &shots, complete.get(&page.key));
+            assert!(coverage.done, "page of {shot}: {coverage:?}");
+        }
+    } else {
+        assert_eq!(members(1).map(|m| m[..4].to_vec()), Some(vec![1, 2, 3, 4]));
+    }
+    assert_eq!(
+        book.page_of(1)
+            .map(|page| page_coverage(page, &shots, None).reference),
+        book.page_of(1)
+            .and_then(|page| page.members.iter().max().copied())
+    );
+    for (page, shot) in [(5, 1), (7, 14)] {
+        if let Some(truth) = truth(&dir, page)
+            && let Some(slot) = book.page_of(shot)
+        {
+            println!("page {page} WER {:.4}", wer(&truth, &slot.text()));
+        }
+    }
+}
+
+/// Page 6 was shot four times with a hand in different places (shots
+/// 10-13); OCR read several printed lines as two parts on either side of the
+/// hand. The page fuses to its printed lines, each once, close to the truth.
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn page_6_hand_shots_fuse_line_for_line() {
+    let Some(dir) = book_dir() else { return };
+    if session_dir(&dir) != "replayed/session-1" {
+        return;
+    }
+    let shots = session(&dir);
+    let book = solve(&shots, &[]);
+    let page = book.page_of(12).expect("page 6");
+    assert_eq!(page.members, vec![10, 11, 12, 13]);
+    for line in &page.lines {
+        println!(
+            "{}{} {}",
+            if line.suspect { "?" } else { " " },
+            if line.cut_start || line.cut_end {
+                "cut"
+            } else {
+                "   "
+            },
+            line.text
+        );
+    }
+    let Some(truth) = truth(&dir, 6) else { return };
+    let printed = truth.lines().filter(|line| !line.trim().is_empty()).count();
+    assert!(
+        page.lines.len().abs_diff(printed) <= 1,
+        "{} fused lines for {printed} printed",
+        page.lines.len()
+    );
+    // Each printed line once: no fused line is a part of another.
+    assert!(
+        page.lines
+            .iter()
+            .all(|line| !line.cut_start && !line.cut_end)
+    );
+    let fused_wer = wer(&truth, &page.text());
+    println!("page 6 WER {fused_wer:.4}");
+    assert!(fused_wer <= 0.03, "{fused_wer}");
+}
