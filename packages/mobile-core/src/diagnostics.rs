@@ -89,6 +89,13 @@ pub struct PageRecord {
     pub shots: Vec<(i64, Option<u64>, String)>,
     /// Fused text, one entry per line: (text, confidence, source observation id).
     pub lines: Vec<(String, f32, i64)>,
+    /// Why the page is not done: fused lines still unclear, or cut (start/end
+    /// unseen), as (line index, reason) — "suspect", "cut start", "cut end".
+    pub unclear: Vec<(usize, String)>,
+    /// Unread areas in the latest shot's page image (x0, y0, x1, y1, 0-1).
+    pub missing: Vec<(f32, f32, f32, f32)>,
+    /// Where the unread part is, in words.
+    pub where_missing: Option<String>,
 }
 
 /// Records one scan session (see the module docs).
@@ -206,6 +213,18 @@ impl Recorder {
             Err(TrySendError::Disconnected(_)) => {
                 log::warn!("diagnostics.still_writer_gone trigger={trigger_id}");
             }
+        }
+    }
+
+    /// Records the preview frame (downscaled) that triggered a still, to compare
+    /// with the still.
+    pub fn preview(&self, trigger_id: u64, frame: &GrayImage) {
+        let path = self.dir.join(format!("preview-{trigger_id}.jpg"));
+        let written = bocr_vision::encode_jpeg(frame, PAGE_JPEG_QUALITY)
+            .map_err(|error| error.to_string())
+            .and_then(|jpeg| std::fs::write(&path, jpeg).map_err(|error| error.to_string()));
+        if let Err(error) = written {
+            log::warn!("diagnostics.preview_failed path={} {error}", path.display());
         }
     }
 

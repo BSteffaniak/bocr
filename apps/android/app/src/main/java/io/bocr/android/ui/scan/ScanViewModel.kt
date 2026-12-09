@@ -159,6 +159,8 @@ class ScanViewModel(
             is ScanEventFfi.CaptureFailed -> chip("Capture failed: ${event.message}", ChipTone.Error)
             is ScanEventFfi.CoverageChanged -> _state.update { it.copy(coverage = event.coverage) }
             is ScanEventFfi.TargetFound -> onTargetFound(event.label)
+            // A blurred or dark photo was dropped; the same view is taken again at once.
+            is ScanEventFfi.StillRetaken -> chip("Retaking — hold still", ChipTone.Info)
         }
     }
 

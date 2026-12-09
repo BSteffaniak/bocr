@@ -77,6 +77,10 @@ enum Command {
         /// `<session>/../replay-<session>`).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Ground truth: a directory of `page-<label>.txt` files; each is scored
+        /// against the replayed page with that label (word error rate).
+        #[arg(long)]
+        truth: Option<PathBuf>,
     },
     /// Exports a book.
     Export {
@@ -104,8 +108,13 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), CoreError> {
-    if let Command::Replay { session, out } = &cli.command {
-        return replay(session, out.clone(), cli.tessdata.clone());
+    if let Command::Replay {
+        session,
+        out,
+        truth,
+    } = &cli.command
+    {
+        return replay(session, out.clone(), truth.as_deref(), cli.tessdata.clone());
     }
     let app = App::open(AppConfig {
         storage_dir: cli.library,
@@ -246,7 +255,7 @@ fn overview(app: &App, book_id: i64) -> Result<(), CoreError> {
 }
 
 /// One page of a session record's `pages.json`: (label, grade, done, lines).
-fn pages_of(dir: &std::path::Path) -> Vec<(String, String, bool, Vec<String>)> {
+fn pages_of(dir: &std::path::Path) -> Vec<PageRow> {
     let Ok(json) = std::fs::read(dir.join("pages.json")) else {
         return Vec::new();
     };
@@ -278,6 +287,7 @@ fn pages_of(dir: &std::path::Path) -> Vec<(String, String, bool, Vec<String>)> {
 fn replay(
     session: &std::path::Path,
     out: Option<PathBuf>,
+    truth: Option<&std::path::Path>,
     tessdata: Option<PathBuf>,
 ) -> Result<(), CoreError> {
     let out = out.unwrap_or_else(|| {
@@ -339,5 +349,120 @@ fn replay(
             )
         );
     }
+    if let Some(truth) = truth {
+        score(&before, &after, truth)?;
+    }
     Ok(())
+}
+
+/// Words of a text normalized for scoring (see `truth/README.txt` of the
+/// recorded fixtures): lowercase, ASCII quotes and dashes, edge punctuation
+/// stripped, single-digit tokens (footnote markers) dropped.
+fn score_words(text: &str) -> Vec<String> {
+    text.replace(['\u{2018}', '\u{2019}'], "'")
+        .replace(['\u{201c}', '\u{201d}'], "\"")
+        .replace(['\u{2014}', '\u{2013}'], " - ")
+        .split_whitespace()
+        .map(|word| {
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+            // "wealth,1": a footnote marker after punctuation.
+            let word = word
+                .rfind(|c: char| !c.is_alphanumeric())
+                .filter(|&at| {
+                    let (head, tail) = word.split_at(at);
+                    head.chars().any(char::is_alphabetic)
+                        && tail.chars().skip(1).all(|c| c.is_ascii_digit())
+                })
+                .map_or(word, |at| {
+                    word[..at].trim_end_matches(|c: char| !c.is_alphanumeric())
+                });
+            word.to_lowercase()
+        })
+        .filter(|word| !word.is_empty())
+        .filter(|word| !(word.len() == 1 && word.chars().all(|c| c.is_ascii_digit())))
+        .collect()
+}
+
+/// Word error rate: word-level edit distance over the reference length.
+#[allow(clippy::cast_precision_loss)] // word counts are small
+fn word_error_rate(reference: &[String], hypothesis: &[String]) -> f64 {
+    let mut previous: Vec<usize> = (0..=hypothesis.len()).collect();
+    for (i, word) in reference.iter().enumerate() {
+        let mut current = vec![i + 1; hypothesis.len() + 1];
+        for (j, other) in hypothesis.iter().enumerate() {
+            let substitution = previous[j] + usize::from(word != other);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        previous = current;
+    }
+    previous[hypothesis.len()] as f64 / reference.len().max(1) as f64
+}
+
+/// One page of a session record: (label, grade, done, lines).
+type PageRow = (String, String, bool, Vec<String>);
+
+/// Scores each `page-<label>.txt` in `truth` against the page with that label,
+/// recorded and replayed.
+fn score(before: &[PageRow], after: &[PageRow], truth: &std::path::Path) -> Result<(), CoreError> {
+    println!(
+        "\n{:<8} {:>14} {:>14}",
+        "truth", "recorded WER", "replayed WER"
+    );
+    let mut files: Vec<PathBuf> = std::fs::read_dir(truth)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|extension| extension == "txt")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("page-"))
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        let Some(label) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.strip_prefix("page-"))
+        else {
+            continue;
+        };
+        let reference = score_words(&std::fs::read_to_string(&path)?);
+        // By label; when no page has it (wrong or missing labels), the best
+        // matching page, named in brackets.
+        let rate = |pages: &[PageRow]| {
+            let wer =
+                |lines: &[String]| word_error_rate(&reference, &score_words(&lines.join("\n")));
+            if let Some((.., lines)) = pages.iter().find(|(page, ..)| page == label) {
+                return format!("{:.1}%", 100.0 * wer(lines));
+            }
+            pages
+                .iter()
+                .map(|(page, .., lines)| (wer(lines), page))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or_else(
+                    || "no pages".to_string(),
+                    |(rate, page)| format!("{:.1}% [as {page}]", 100.0 * rate),
+                )
+        };
+        println!("p. {label:<5} {:>18} {:>18}", rate(before), rate(after));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_error_rate_counts_edits_after_normalizing() {
+        let reference = score_words("The \u{201c}fourth\u{201d} century—of wealth,1 the");
+        assert_eq!(
+            reference,
+            ["the", "fourth", "century", "of", "wealth", "the"]
+        );
+        let hypothesis = score_words("the \"fourth\" centry - of wealth,");
+        assert!((word_error_rate(&reference, &hypothesis) - 2.0 / 6.0).abs() < 1e-9);
+    }
 }

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use bocr_library_models::{BookSnapshot, StoredObservation};
 use bocr_ocr_models::{NumeralStyle, OcrLine, PageLabel, QualityGrade, QualityIssue};
 use bocr_ordering_models::{
-    Issue, MissingKind, Observation, ObservationId, OrderedBook, PageKey, PageSlot, Slot,
-    SpreadSide,
+    Issue, MissingKind, Observation, ObservationId, OrderedBook, PageCoverage, PageKey, PageRegion,
+    PageSlot, Slot, SpreadSide,
 };
 use bocr_vision_models::PageSide;
 
@@ -56,6 +56,9 @@ pub struct Derived {
     pub observations: BTreeMap<ObservationId, StoredObservation>,
     /// Latest user text edit per page.
     pub edits: BTreeMap<PageKey, String>,
+    /// The solver's input (observations with a finished reading), for per-page
+    /// coverage.
+    pub inputs: Vec<Observation>,
 }
 
 const fn spread_side(side: PageSide) -> SpreadSide {
@@ -118,6 +121,7 @@ pub fn derive(snapshot: BookSnapshot) -> Derived {
         ordered,
         observations,
         edits,
+        inputs,
     }
 }
 
@@ -281,19 +285,45 @@ pub fn page_completeness(derived: &Derived, page: &PageSlot) -> Option<f32> {
         .map(|estimate| estimate.fraction)
 }
 
+/// What all shots of a page have read of it (see
+/// [`bocr_ordering::page_coverage`]): whether it is done, and where it is
+/// still unread in its latest shot.
+#[must_use]
+pub fn page_coverage(derived: &Derived, page: &PageSlot) -> PageCoverage {
+    let completeness = bocr_ordering::completeness(&derived.ordered);
+    bocr_ordering::page_coverage(page, &derived.inputs, completeness.get(&page.key))
+}
+
 /// Whether the scan screen calls a page done, and its estimated completeness.
 ///
-/// Done means the text fused from all its shots reads cleanly
-/// ([`bocr_ordering::page_text_clean`]: no more than a stray suspect line) and
-/// the page is complete when that can be estimated. The grade is not used: it
-/// belongs to the best single shot, while several imperfect shots can fuse
-/// into clean text.
+/// Done means every line of the page was read cleanly in some shot (none still
+/// unclear, cut by a hand or the frame, or hidden) and the page is complete
+/// when that can be estimated. The grade is not used: it belongs to the best
+/// single shot, while several imperfect shots can fuse into clean text.
 #[must_use]
 pub fn page_done(derived: &Derived, page: &PageSlot) -> (bool, Option<f32>) {
-    let completeness = page_completeness(derived, page);
-    let done = bocr_ordering::page_text_clean(page)
-        && completeness.is_none_or(|value| value >= COMPLETE_PAGE);
-    (done, completeness)
+    (
+        page_coverage(derived, page).done,
+        page_completeness(derived, page),
+    )
+}
+
+/// Where on the page its unread part is, in words for the guidance line
+/// ("left side", "bottom"); the two largest areas.
+#[must_use]
+pub fn where_missing_text(regions: &[PageRegion]) -> Option<String> {
+    let words: Vec<&str> = regions
+        .iter()
+        .take(2)
+        .map(|region| match region {
+            PageRegion::Left => "left side",
+            PageRegion::Right => "right side",
+            PageRegion::Top => "top",
+            PageRegion::Bottom => "bottom",
+            PageRegion::Middle => "middle",
+        })
+        .collect();
+    (!words.is_empty()).then(|| words.join(" and "))
 }
 
 /// The page's display text: the user's edit or the fused OCR text.

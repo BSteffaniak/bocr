@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use bocr_vision_models::{CaptureHint, FrameAnalysis, PageSide, Quad, RegionAnalysis};
+use bocr_vision_models::{CaptureHint, FrameAnalysis, PageSide, Point, Quad, RegionAnalysis};
 
 /// Tunables for capture triggering.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +64,13 @@ pub struct CaptureConfig {
     /// Min fraction of a region covered by text before it is worth capturing
     /// (blank walls, desks and empty pages are never captured automatically).
     pub min_text_density: f32,
+    /// No automatic capture this long after the first frame: the camera's
+    /// full-resolution stream is still settling focus and exposure.
+    pub warmup_ms: u64,
+    /// When the last still of this view left its page partly unread, scene
+    /// change (summed, as for `moved_change`) at which the view counts as new:
+    /// a hand moved off the unread part.
+    pub partial_moved_change: f32,
 }
 
 impl Default for CaptureConfig {
@@ -78,6 +85,8 @@ impl Default for CaptureConfig {
             peak_fraction: 0.8,
             max_focus_wait_ms: 1_200,
             retry_ms: 3_000,
+            warmup_ms: 1_200,
+            partial_moved_change: 15.0,
             max_retries: 2,
             still_timeout_ms: 8_000,
             max_pending_stills: 2,
@@ -122,6 +131,11 @@ pub struct RegionFeedback {
     /// Advice that does not block capture (glare, cut off, small text, a
     /// finger in the way), most important first.
     pub tip: Option<CaptureHint>,
+    /// Parts of this page still unread by any shot, normalized to the frame
+    /// (only while the view is the one last captured).
+    pub missing: Vec<Quad>,
+    /// Where the unread part is, in words ("left side").
+    pub where_missing: Option<String>,
 }
 
 /// A request to take a full-resolution still.
@@ -150,10 +164,28 @@ pub struct FrameDecision {
 }
 
 /// Outcome of one page of a still.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PageResult {
     label: Option<String>,
     complete: bool,
+    /// Unread areas, normalized to the page region.
+    missing: Vec<Quad>,
+    where_missing: Option<String>,
+}
+
+/// What came of one page of a still (all shots of that page so far).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageOutcome {
+    /// Page label, if read.
+    pub label: Option<String>,
+    /// Whether the page is done: all its text read cleanly.
+    pub complete: bool,
+    /// Areas of the page still unread, normalized to the page region (0-1
+    /// across the region's outline), for shading on the live view.
+    pub missing: Vec<Quad>,
+    /// Where the unread part is, in words ("left side", "bottom"), for the
+    /// guidance line.
+    pub where_missing: Option<String>,
 }
 
 /// The most recent still and what came of it.
@@ -183,12 +215,32 @@ pub struct CaptureController {
     /// Pending stills: trigger id → (requested at, per-side fingerprints).
     pending: BTreeMap<u64, (u64, Vec<(PageSide, u64)>)>,
     manual_request: bool,
+    /// Timestamp of the first frame (camera warm-up).
+    first_frame_ms: Option<u64>,
 }
 
 /// Hamming distance between two 64-bit fingerprints.
 #[must_use]
 pub const fn hamming(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
+}
+
+/// Maps a quad normalized to `region` (0-1 across its outline) into the
+/// frame, bilinearly through the region's corners.
+fn within(region: &Quad, area: &Quad) -> Quad {
+    let [tl, tr, br, bl] = region.corners;
+    let map = |u: f32, v: f32| {
+        let lerp = |a: f32, b: f32, t: f32| (b - a).mul_add(t, a);
+        let top = (lerp(tl.x, tr.x, u), lerp(tl.y, tr.y, u));
+        let bottom = (lerp(bl.x, br.x, u), lerp(bl.y, br.y, u));
+        Point {
+            x: lerp(top.0, bottom.0, v),
+            y: lerp(top.1, bottom.1, v),
+        }
+    };
+    Quad {
+        corners: area.corners.map(|corner| map(corner.x, corner.y)),
+    }
 }
 
 /// The most important problem that blocks capture, if any.
@@ -225,6 +277,7 @@ impl CaptureController {
             last: None,
             pending: BTreeMap::new(),
             manual_request: false,
+            first_frame_ms: None,
         }
     }
 
@@ -241,8 +294,7 @@ impl CaptureController {
         &mut self,
         trigger_id: u64,
         side: PageSide,
-        label: Option<String>,
-        complete: bool,
+        outcome: PageOutcome,
     ) -> Option<u64> {
         let fingerprint = self
             .pending
@@ -250,9 +302,30 @@ impl CaptureController {
             .and_then(|(_, regions)| regions.iter().find(|(s, _)| *s == side))
             .map(|(_, fingerprint)| *fingerprint);
         if let Some(last) = self.last.as_mut().filter(|l| l.trigger_id == trigger_id) {
-            last.results.insert(side, PageResult { label, complete });
+            last.results.insert(
+                side,
+                PageResult {
+                    label: outcome.label,
+                    complete: outcome.complete,
+                    missing: outcome.missing,
+                    where_missing: outcome.where_missing,
+                },
+            );
         }
         fingerprint
+    }
+
+    /// Drops a still that turned out unusable (it did not show what the
+    /// preview did): the view is captured again as soon as it is steady.
+    pub fn still_rejected(&mut self, trigger_id: u64) {
+        self.pending.remove(&trigger_id);
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|last| last.trigger_id == trigger_id)
+        {
+            self.last = None;
+        }
     }
 
     /// Marks a still as fully handled (processed, failed or abandoned).
@@ -278,8 +351,15 @@ impl CaptureController {
         };
         #[allow(clippy::cast_precision_loss)] // frame widths are small
         let moved_px = self.config.moved_fraction * analysis.width as f32;
+        // After a partial result, a hand moving off the unread part is enough.
+        let partial = last.results.values().any(|result| !result.complete);
+        let change_needed = if partial {
+            self.config.partial_moved_change
+        } else {
+            self.config.moved_change
+        };
         if self.displacement.0.hypot(self.displacement.1) >= moved_px
-            || self.changed >= self.config.moved_change
+            || self.changed >= change_needed
         {
             return true;
         }
@@ -358,6 +438,8 @@ impl CaptureController {
     pub fn on_frame(&mut self, analysis: &FrameAnalysis) -> FrameDecision {
         let now = analysis.timestamp_ms;
         self.expire(now);
+        let warmed_up =
+            now.saturating_sub(*self.first_frame_ms.get_or_insert(now)) >= self.config.warmup_ms;
         let (steady, steady_for, sharp) = self.track_steadiness(analysis);
         let moved = self.moved_since_capture(analysis);
         let pending_view = !moved
@@ -375,7 +457,7 @@ impl CaptureController {
             .any(|region| region.metrics.text_density >= self.config.min_text_density);
         let settled = steady && steady_for >= self.config.settle_ms && !blocked && has_text;
         let retry = !moved && self.retry_due(now);
-        let wants_capture = settled && sharp && (moved || retry) && !pending_view;
+        let wants_capture = settled && sharp && warmed_up && (moved || retry) && !pending_view;
 
         let mut regions: Vec<RegionFeedback> = analysis
             .regions
@@ -404,11 +486,22 @@ impl CaptureController {
                 } else {
                     RegionState::Settling
                 };
+                let unread = self
+                    .result_for(region.side)
+                    .filter(|result| !moved && !result.complete);
                 RegionFeedback {
                     side: region.side,
                     quad: region.quad,
                     state,
                     tip: tip(region),
+                    missing: unread.map_or_else(Vec::new, |result| {
+                        result
+                            .missing
+                            .iter()
+                            .map(|area| within(&region.quad, area))
+                            .collect()
+                    }),
+                    where_missing: unread.and_then(|result| result.where_missing.clone()),
                 }
             })
             .collect();
@@ -496,6 +589,22 @@ mod tests {
         }
     }
 
+    /// The default config without camera warm-up (tests start at t = 0).
+    fn config() -> CaptureConfig {
+        CaptureConfig {
+            warmup_ms: 0,
+            ..CaptureConfig::default()
+        }
+    }
+
+    fn outcome(label: Option<&str>, complete: bool) -> PageOutcome {
+        PageOutcome {
+            label: label.map(str::to_string),
+            complete,
+            ..PageOutcome::default()
+        }
+    }
+
     fn frame(timestamp_ms: u64, regions: Vec<RegionAnalysis>) -> FrameAnalysis {
         FrameAnalysis {
             timestamp_ms,
@@ -548,7 +657,7 @@ mod tests {
             let analysis = make(t);
             if let Some(request) = controller.on_frame(&analysis).capture {
                 for (side, _) in &request.regions {
-                    controller.region_done(request.trigger_id, *side, Some("7".into()), complete);
+                    controller.region_done(request.trigger_id, *side, outcome(Some("7"), complete));
                 }
                 controller.still_done(request.trigger_id);
                 triggers.push(request.trigger_id);
@@ -559,13 +668,13 @@ mod tests {
 
     #[test]
     fn captures_once_after_settling() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         let mut requests = Vec::new();
         for t in (0..3000).step_by(66) {
             if let Some(request) = controller.on_frame(&spread(t, 0xAAAA, 0x5555)).capture {
                 requests.push((t, request.clone()));
-                controller.region_done(request.trigger_id, PageSide::Left, None, true);
-                controller.region_done(request.trigger_id, PageSide::Right, None, true);
+                controller.region_done(request.trigger_id, PageSide::Left, outcome(None, true));
+                controller.region_done(request.trigger_id, PageSide::Right, outcome(None, true));
                 controller.still_done(request.trigger_id);
             }
         }
@@ -576,7 +685,7 @@ mod tests {
 
     #[test]
     fn complete_result_shows_accepted_until_the_camera_moves() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         run(&mut controller, 0, 1000, |t| single(t, 1), true);
         let decision = controller.on_frame(&single(1066, 1));
         assert_eq!(
@@ -601,7 +710,7 @@ mod tests {
     #[test]
     fn similar_looking_pages_are_still_captured_after_a_page_turn() {
         // Dense text pages hash alike; the motion of the turn decides.
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         let first = run(&mut controller, 0, 1000, |t| single(t, 0xFFFF), true);
         run(
             &mut controller,
@@ -616,7 +725,7 @@ mod tests {
 
     #[test]
     fn partial_result_asks_for_more_and_reshoots_a_held_view() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         let triggers = run(&mut controller, 0, 12_000, |t| single(t, 1), false);
         // First shot, then max_retries re-shoots, each after retry_ms.
         assert_eq!(triggers.len(), 3, "{triggers:?}");
@@ -631,7 +740,7 @@ mod tests {
 
     #[test]
     fn advisory_hints_do_not_block_and_show_as_tips() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         let make = |t| {
             frame(
                 t,
@@ -653,7 +762,7 @@ mod tests {
 
     #[test]
     fn blocking_hint_shows_and_never_captures() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         for t in (0..2000).step_by(66) {
             let decision = controller.on_frame(&frame(
                 t,
@@ -669,7 +778,7 @@ mod tests {
 
     #[test]
     fn detection_flicker_does_not_restart_settling() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         let triggers = run(
             &mut controller,
             0,
@@ -688,7 +797,7 @@ mod tests {
 
     #[test]
     fn hand_tremor_counts_as_steady_and_does_not_add_up_to_a_new_view() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         let tremble = |t: u64| {
             let mut analysis = single(t, 1);
             // ±2.5 px back and forth, as a held phone does.
@@ -704,7 +813,7 @@ mod tests {
 
     #[test]
     fn panning_to_another_part_of_the_page_is_a_new_view() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         run(&mut controller, 0, 1000, |t| single(t, 1), false);
         // Slide down the page: 30 px per frame for ~10 frames, little change.
         run(
@@ -724,7 +833,7 @@ mod tests {
 
     #[test]
     fn motion_shows_hold_still() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         let decision = controller.on_frame(&moving(single(0, 1), 20.0));
         assert_eq!(
             decision.regions[0].state,
@@ -735,7 +844,7 @@ mod tests {
 
     #[test]
     fn waits_for_the_sharpest_frame() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         let make = |t: u64| {
             let mut analysis = single(t, 1);
             // Focus hunting: sharp at 200 ms, soft afterwards until 600 ms.
@@ -757,7 +866,7 @@ mod tests {
     fn backpressure_holds_captures_until_stills_finish() {
         let config = CaptureConfig {
             max_pending_stills: 1,
-            ..CaptureConfig::default()
+            ..config()
         };
         let mut controller = CaptureController::new(config);
         let mut first = None;
@@ -788,7 +897,7 @@ mod tests {
 
     #[test]
     fn region_done_returns_the_request_fingerprint() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         let mut trigger = None;
         for t in (0..1000).step_by(66) {
             if let Some(request) = controller.on_frame(&single(t, 0x1234)).capture {
@@ -797,14 +906,14 @@ mod tests {
         }
         let trigger = trigger.expect("capture");
         assert_eq!(
-            controller.region_done(trigger, PageSide::Single, Some("9".into()), true),
+            controller.region_done(trigger, PageSide::Single, outcome(Some("9"), true)),
             Some(0x1234)
         );
     }
 
     #[test]
     fn regions_without_text_are_never_captured() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         let mut blank = region(PageSide::Single, 7, vec![]);
         blank.metrics.text_density = 0.0;
         for t in (0..2000).step_by(66) {
@@ -816,7 +925,7 @@ mod tests {
 
     #[test]
     fn manual_request_captures_immediately() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         controller.request_manual();
         let decision = controller.on_frame(&frame(0, vec![]));
         let request = decision.capture.expect("manual capture");
@@ -826,11 +935,105 @@ mod tests {
 
     #[test]
     fn lost_stills_expire() {
-        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut controller = CaptureController::new(config());
         controller.request_manual();
         let _ = controller.on_frame(&frame(0, vec![]));
         assert_eq!(controller.pending_stills(), 1);
         let _ = controller.on_frame(&frame(9_000, vec![]));
         assert_eq!(controller.pending_stills(), 0);
+    }
+
+    #[test]
+    fn no_automatic_capture_while_the_camera_warms_up() {
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let early = run(&mut controller, 0, 1_100, |t| single(t, 1), true);
+        assert_eq!(early, Vec::<u64>::new());
+        let later = run(&mut controller, 1_100, 2_000, |t| single(t, 1), true);
+        assert_eq!(later.len(), 1);
+    }
+
+    #[test]
+    fn moving_a_hand_off_a_partial_page_captures_without_waiting() {
+        let mut controller = CaptureController::new(config());
+        // First shot: page partly hidden by a hand.
+        let first = run(&mut controller, 0, 700, |t| single(t, 1), false);
+        assert_eq!(first.len(), 1);
+        // The hand moves (scene change, no camera motion), then stays still:
+        // captured again well before the 3 s re-shoot.
+        let moving = |t: u64| {
+            let mut analysis = single(t, 1);
+            analysis.change = 14.0;
+            analysis
+        };
+        run(&mut controller, 700, 900, moving, false);
+        let second = run(&mut controller, 900, 1_700, |t| single(t, 1), false);
+        assert_eq!(second.len(), 1, "{second:?}");
+    }
+
+    #[test]
+    fn a_rejected_still_is_retaken_at_once() {
+        let mut controller = CaptureController::new(config());
+        let mut taken = Vec::new();
+        for t in (0..2_000).step_by(66) {
+            if let Some(request) = controller.on_frame(&single(t, 1)).capture {
+                taken.push(t);
+                if taken.len() == 1 {
+                    controller.still_rejected(request.trigger_id);
+                } else {
+                    controller.still_done(request.trigger_id);
+                }
+            }
+        }
+        assert_eq!(taken.len(), 2, "{taken:?}");
+        assert!(taken[1] - taken[0] < 200, "{taken:?}");
+    }
+
+    #[test]
+    fn unread_areas_are_mapped_onto_the_live_page() {
+        let mut controller = CaptureController::new(config());
+        let mut quad = Quad::FULL;
+        quad.corners = [
+            Point { x: 0.2, y: 0.1 },
+            Point { x: 0.8, y: 0.1 },
+            Point { x: 0.8, y: 0.9 },
+            Point { x: 0.2, y: 0.9 },
+        ];
+        let make = |t: u64| {
+            let mut analysis = single(t, 1);
+            analysis.regions[0].quad = quad;
+            analysis
+        };
+        let left_half = Quad {
+            corners: [
+                Point { x: 0.0, y: 0.0 },
+                Point { x: 0.5, y: 0.0 },
+                Point { x: 0.5, y: 1.0 },
+                Point { x: 0.0, y: 1.0 },
+            ],
+        };
+        let mut trigger = None;
+        for t in (0..700).step_by(66) {
+            if let Some(request) = controller.on_frame(&make(t)).capture {
+                trigger = Some(request.trigger_id);
+            }
+        }
+        let trigger = trigger.expect("capture");
+        controller.region_done(
+            trigger,
+            PageSide::Single,
+            PageOutcome {
+                label: Some("7".into()),
+                complete: false,
+                missing: vec![left_half],
+                where_missing: Some("left side".into()),
+            },
+        );
+        controller.still_done(trigger);
+        let decision = controller.on_frame(&make(800));
+        let region = &decision.regions[0];
+        assert_eq!(region.where_missing.as_deref(), Some("left side"));
+        let corners = region.missing[0].corners;
+        assert!((corners[0].x - 0.2).abs() < 1e-5 && (corners[1].x - 0.5).abs() < 1e-5);
+        assert!((corners[2].y - 0.9).abs() < 1e-5);
     }
 }

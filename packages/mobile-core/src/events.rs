@@ -58,6 +58,14 @@ pub enum ScanEvent {
         /// Details.
         message: String,
     },
+    /// A still did not show what the preview did (the camera had not settled
+    /// or the phone moved); it was dropped and the view is taken again.
+    StillRetaken {
+        /// Still trigger id.
+        trigger_id: u64,
+        /// What differed.
+        reason: String,
+    },
     /// Coverage changed.
     CoverageChanged(Coverage),
     /// The targeted page was captured.

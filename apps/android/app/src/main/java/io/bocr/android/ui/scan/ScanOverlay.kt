@@ -61,11 +61,19 @@ fun guidance(overlay: OverlayState): ScanChip? {
             line("Got the photo — reading it. You can turn the page.", ChipTone.Good)
         regions.all { it.state == RegionStateFfi.ACCEPTED } ->
             line("✓ ${labels.ifEmpty { "Page" }} done — turn the page", ChipTone.Good)
-        regions.any { it.state == RegionStateFfi.PARTIAL } -> line(
-            "Got part of ${labels.ifEmpty { "this page" }} — show the rest" +
-                (tip?.let { ": ${hintText(it).lowercase()}" } ?: " (closer, or another angle)"),
-            ChipTone.Info,
-        )
+        regions.any { it.state == RegionStateFfi.PARTIAL } -> {
+            val page = labels.ifEmpty { "this page" }
+            val where = regions.firstNotNullOfOrNull { it.whereMissing }
+            line(
+                when {
+                    // The unread part is known: point at it (usually where the hand was).
+                    where != null -> "Got most of $page — move your hand off the $where and hold still"
+                    tip != null -> "Got part of $page — show the rest: ${hintText(tip).lowercase()}"
+                    else -> "Got part of $page — show the rest (move your hand, or another angle)"
+                },
+                ChipTone.Info,
+            )
+        }
         regions.any { it.state == RegionStateFfi.REJECTED } ->
             line(regions.firstNotNullOfOrNull { it.hint }?.let(::hintText) ?: "Hold still", ChipTone.Warning)
         regions.any { it.state == RegionStateFfi.READY } -> line("Hold still…", ChipTone.Info)
@@ -108,6 +116,27 @@ fun ScanOverlay(overlay: OverlayState, modifier: Modifier = Modifier, badgeTopIn
             }
             if (region.state == RegionStateFfi.ACCEPTED || region.state == RegionStateFfi.PARTIAL) {
                 drawPath(path, color.copy(alpha = 0.18f))
+            }
+            // Parts of the page no shot has read yet (often under a hand): shaded, so the
+            // user sees where to move it.
+            for (missing in region.missing) {
+                val area = transform.mapQuad(missing.points) ?: continue
+                val shade = Path().apply {
+                    moveTo(area[0], area[1])
+                    lineTo(area[2], area[3])
+                    lineTo(area[4], area[5])
+                    lineTo(area[6], area[7])
+                    close()
+                }
+                drawPath(shade, StatusColors.Amber.copy(alpha = 0.35f))
+                drawPath(
+                    shade,
+                    StatusColors.Amber,
+                    style = Stroke(
+                        width = 2 * density,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8 * density, 6 * density)),
+                    ),
+                )
             }
             drawPath(
                 path,

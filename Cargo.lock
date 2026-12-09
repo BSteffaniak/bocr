@@ -340,6 +340,7 @@ dependencies = [
  "bocr_vision",
  "bocr_vision_models",
  "log",
+ "serde_json",
  "thiserror",
 ]
 
@@ -360,6 +361,7 @@ dependencies = [
  "bocr_ordering_models",
  "log",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]

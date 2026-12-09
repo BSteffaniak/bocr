@@ -146,6 +146,11 @@ pub struct RegionFeedbackFfi {
     /// Advice that does not block capture (glare, cut off, small text, a
     /// finger in the way).
     pub tip: Option<CaptureHintFfi>,
+    /// Parts of this page still unread by any shot (outlines in the frame), to
+    /// shade on the preview.
+    pub missing: Vec<QuadFfi>,
+    /// Where the unread part is, in words ("left side").
+    pub where_missing: Option<String>,
     /// Page label once known, e.g. `"142"`.
     pub label: Option<String>,
 }
@@ -268,6 +273,14 @@ pub enum ScanEventFfi {
     CoverageChanged {
         /// New coverage.
         coverage: CoverageFfi,
+    },
+    /// A photo did not show what the preview did (camera not settled, phone
+    /// moved); it was dropped and the view is taken again.
+    StillRetaken {
+        /// Still trigger id.
+        trigger_id: u64,
+        /// What differed (for logs).
+        reason: String,
     },
     /// The targeted page was captured.
     TargetFound {

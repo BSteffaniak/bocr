@@ -91,6 +91,8 @@ fn region(region: RegionFeedback) -> RegionFeedbackFfi {
         hint,
         tip: region.tip.map(self::hint),
         label,
+        missing: region.missing.iter().map(quad).collect(),
+        where_missing: region.where_missing,
     }
 }
 
@@ -179,6 +181,9 @@ pub fn scan_event(event: ScanEvent) -> ScanEventFfi {
             coverage: coverage(value),
         },
         ScanEvent::TargetFound { label } => ScanEventFfi::TargetFound { label },
+        ScanEvent::StillRetaken { trigger_id, reason } => {
+            ScanEventFfi::StillRetaken { trigger_id, reason }
+        }
     }
 }
 

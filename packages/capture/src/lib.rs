@@ -13,8 +13,8 @@ pub mod controller;
 pub mod pipeline;
 
 pub use controller::{
-    CaptureConfig, CaptureController, CaptureRequest, FrameDecision, RegionFeedback, RegionState,
-    hamming,
+    CaptureConfig, CaptureController, CaptureRequest, FrameDecision, PageOutcome, RegionFeedback,
+    RegionState, hamming,
 };
 pub use pipeline::{
     ObservationId, PageProcessor, PageReader, PageSink, Pipeline, PipelineConfig, PipelineError,

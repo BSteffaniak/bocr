@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bocr_capture::{
-    CaptureConfig, CaptureController, PageProcessor, PageReader, PageSink, Pipeline,
+    CaptureConfig, CaptureController, PageOutcome, PageProcessor, PageReader, PageSink, Pipeline,
     PipelineConfig, PipelineError, RegionFeedback, StillJob,
 };
 use bocr_library_models::{BookId, NewObservation, ScanSession as SessionRecord};
@@ -98,6 +98,9 @@ struct SessionState {
     target: Mutex<Option<PageLabel>>,
     /// Regions requested per trigger, consumed by `submit_still`.
     requests: Mutex<BTreeMap<u64, Vec<(PageSide, Quad)>>>,
+    /// How each requested region looked in the preview that triggered it,
+    /// to check the still against (see [`appearance`]).
+    expected: Mutex<BTreeMap<u64, Vec<Appearance>>>,
     /// Diagnostics, when enabled.
     recorder: Option<Recorder>,
     /// Observations stored by this session: (id, trigger, side).
@@ -277,18 +280,38 @@ impl PageSink for SessionState {
             || bocr_ocr::check_text(&reading).suspect_lines,
             |slot| slot.suspect_lines,
         );
-        let (complete, completeness) = slot.map_or_else(
-            || (bocr_ocr::check_text(&reading).is_clean(), None),
-            |slot| overview::page_done(&derived, slot),
+        let coverage = slot.map(|slot| overview::page_coverage(&derived, slot));
+        let completeness = slot.and_then(|slot| overview::page_completeness(&derived, slot));
+        let complete = coverage.as_ref().map_or_else(
+            || bocr_ocr::check_text(&reading).is_clean(),
+            |coverage| coverage.done,
         );
+        // Unread areas are in the page image of the page's latest shot; they
+        // only line up with the live view when that is this shot.
+        let (missing, where_missing) = coverage
+            .as_ref()
+            .filter(|coverage| !coverage.done && coverage.reference == observation)
+            .map_or_else(
+                || (Vec::new(), None),
+                |coverage| {
+                    (
+                        coverage.missing.iter().map(rect_quad).collect(),
+                        overview::where_missing_text(&coverage.where_missing),
+                    )
+                },
+            );
         self.controller
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .region_done(
                 trigger_id,
                 page.side,
-                label.map(|l| l.to_string()),
-                complete,
+                PageOutcome {
+                    label: label.map(|l| l.to_string()),
+                    complete,
+                    missing,
+                    where_missing,
+                },
             );
         self.emit(ScanEvent::PageAccepted {
             observation_id: observation,
@@ -372,6 +395,7 @@ impl ScanSession {
             events: EventQueue::default(),
             target: Mutex::new(None),
             requests: Mutex::new(BTreeMap::new()),
+            expected: Mutex::new(BTreeMap::new()),
             recorder: shared_diagnostics,
             stored: Mutex::new(Vec::new()),
         });
@@ -438,6 +462,25 @@ impl ScanSession {
             }
         }
         if let Some(request) = &decision.capture {
+            let small = bocr_vision::downscale(&frame, CHECK_WIDTH);
+            if let Some(recorder) = &self.state.recorder {
+                recorder.preview(request.trigger_id, &small);
+            }
+            // Manual captures of nothing in particular are not checked.
+            if !request.manual {
+                self.state
+                    .expected
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(
+                        request.trigger_id,
+                        request
+                            .regions
+                            .iter()
+                            .map(|(_, quad)| appearance(&small, quad))
+                            .collect(),
+                    );
+            }
             self.state
                 .requests
                 .lock()
@@ -498,6 +541,34 @@ impl ScanSession {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&trigger_id)
             .unwrap_or_default();
+        let expected = self
+            .state
+            .expected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&trigger_id);
+        if let Some(expected) = expected {
+            let small = bocr_vision::downscale(&still, CHECK_WIDTH);
+            let mismatch = regions
+                .iter()
+                .zip(&expected)
+                .find_map(|((_, quad), preview)| mismatch(*preview, appearance(&small, quad)));
+            if let Some(why) = mismatch {
+                // The photo does not show what the preview did (the camera had
+                // not settled, or the phone moved): drop it and take another.
+                log::info!("scan.still_rejected trigger={trigger_id} {why}");
+                self.state
+                    .controller
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .still_rejected(trigger_id);
+                self.state.emit(ScanEvent::StillRetaken {
+                    trigger_id,
+                    reason: why,
+                });
+                return Ok(());
+            }
+        }
         match self.pipeline.submit(StillJob {
             trigger_id,
             still,
@@ -621,6 +692,80 @@ impl ScanSession {
     }
 }
 
+/// Width at which a still is compared with the preview that triggered it.
+const CHECK_WIDTH: u32 = 480;
+/// A still whose page brightness differs from the preview's by more than this
+/// (0-255) is rejected.
+const MAX_BRIGHTNESS_CHANGE: f32 = 45.0;
+/// A still whose page shows less than this fraction of the preview's text is
+/// rejected (out of focus, or the page left the frame).
+const MIN_TEXT_KEPT: f32 = 0.35;
+/// Below this preview text density the text comparison is not meaningful.
+const MIN_TEXT_TO_CHECK: f32 = 0.08;
+
+/// How a page region looks: mean brightness and text density over the
+/// bounding box of its outline, on an image downscaled to [`CHECK_WIDTH`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Appearance {
+    brightness: f32,
+    text_density: f32,
+}
+
+fn appearance(image: &GrayImage, quad: &Quad) -> Appearance {
+    let (w, h) = (image.width, image.height);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let to_px = |value: f32, size: u32| ((value.clamp(0.0, 1.0) * size as f32) as u32).min(size);
+    let xs = quad.corners.map(|corner| to_px(corner.x, w));
+    let ys = quad.corners.map(|corner| to_px(corner.y, h));
+    let (x0, x1) = (
+        xs.into_iter().min().unwrap_or(0),
+        xs.into_iter().max().unwrap_or(w),
+    );
+    let (y0, y1) = (
+        ys.into_iter().min().unwrap_or(0),
+        ys.into_iter().max().unwrap_or(h),
+    );
+    if x1 <= x0 + 8 || y1 <= y0 + 8 {
+        return Appearance {
+            brightness: 0.0,
+            text_density: 0.0,
+        };
+    }
+    let mut data = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+    for y in y0..y1 {
+        let row = (y * w) as usize;
+        data.extend_from_slice(&image.data[row + x0 as usize..row + x1 as usize]);
+    }
+    let metrics = bocr_vision::region_metrics(&GrayImage::new(x1 - x0, y1 - y0, data));
+    Appearance {
+        brightness: metrics.brightness,
+        text_density: metrics.text_density,
+    }
+}
+
+/// Why `still` does not show what `preview` did, if it does not.
+fn mismatch(preview: Appearance, still: Appearance) -> Option<String> {
+    if (preview.brightness - still.brightness).abs() > MAX_BRIGHTNESS_CHANGE {
+        return Some(format!(
+            "brightness {:.0} in the preview, {:.0} in the photo",
+            preview.brightness, still.brightness
+        ));
+    }
+    if preview.text_density >= MIN_TEXT_TO_CHECK
+        && still.text_density < preview.text_density * MIN_TEXT_KEPT
+    {
+        return Some(format!(
+            "text density {:.2} in the preview, {:.2} in the photo",
+            preview.text_density, still.text_density
+        ));
+    }
+    None
+}
+
 /// Every page holding an observation of this session, as fused from all its
 /// shots, and the whole book's text (pages in order, labelled).
 fn session_pages(
@@ -648,7 +793,29 @@ fn session_pages(
             continue;
         }
         let (complete, completeness) = overview::page_done(derived, page);
+        let coverage = overview::page_coverage(derived, page);
         pages.push(PageRecord {
+            unclear: page
+                .lines
+                .iter()
+                .enumerate()
+                .flat_map(|(index, line)| {
+                    [
+                        (line.suspect, "suspect"),
+                        (line.cut_start, "cut start"),
+                        (line.cut_end, "cut end"),
+                    ]
+                    .into_iter()
+                    .filter(|(flag, _)| *flag)
+                    .map(move |(_, why)| (index, why.to_string()))
+                })
+                .collect(),
+            missing: coverage
+                .missing
+                .iter()
+                .map(|rect| (rect.x0, rect.y0, rect.x1, rect.y1))
+                .collect(),
+            where_missing: overview::where_missing_text(&coverage.where_missing),
             page_key: page.key,
             label,
             grade: format!("{:?}", page.grade),
@@ -676,6 +843,22 @@ fn session_pages(
     (pages, book)
 }
 
+/// A rectangle normalized to a page image as a quad (corners TL, TR, BR, BL).
+fn rect_quad(rect: &bocr_ordering_models::NormRect) -> Quad {
+    let point = |x: f32, y: f32| bocr_vision_models::Point {
+        x: x.clamp(0.0, 1.0),
+        y: y.clamp(0.0, 1.0),
+    };
+    Quad {
+        corners: [
+            point(rect.x0, rect.y0),
+            point(rect.x1, rect.y0),
+            point(rect.x1, rect.y1),
+            point(rect.x0, rect.y1),
+        ],
+    }
+}
+
 /// A 0-1 fraction as a whole percentage.
 fn percent(fraction: f32) -> u8 {
     // Clamped to 0-100 first, so the cast cannot truncate or wrap.
@@ -693,4 +876,55 @@ fn to_gray(luma: &[u8], width: u32, height: u32, row_stride: u32) -> Result<Gray
         )));
     }
     Ok(GrayImage::from_strided(width, height, row_stride, luma))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks the still-vs-preview test on the user's recorded sessions: the
+    /// preview's region metrics at the capture frame against the still.
+    #[test]
+    #[ignore = "needs local recorded fixtures"]
+    fn recorded_stills_match_their_previews_unless_broken() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/recorded/marriage-family-life");
+        if !root.exists() {
+            return;
+        }
+        let mut rejected = Vec::new();
+        for session in ["session-1", "session-2"] {
+            let dir = root.join(session);
+            let frames = std::fs::read_to_string(dir.join("frames.jsonl")).expect("frames");
+            for line in frames.lines() {
+                let frame: serde_json::Value = serde_json::from_str(line).expect("frame");
+                let Some(trigger) = frame["capture"].as_u64() else {
+                    continue;
+                };
+                let Ok(jpeg) = std::fs::read(dir.join(format!("still-{trigger}.jpg"))) else {
+                    continue;
+                };
+                let region = &frame["analysis"]["regions"][0];
+                let quad: Quad = serde_json::from_value(region["quad"].clone()).expect("quad");
+                #[allow(clippy::cast_possible_truncation)] // metrics are small floats
+                let preview = Appearance {
+                    brightness: region["metrics"]["brightness"].as_f64().unwrap_or(0.0) as f32,
+                    text_density: region["metrics"]["text_density"].as_f64().unwrap_or(0.0) as f32,
+                };
+                let still = bocr_vision::decode_image(&jpeg).expect("decode");
+                let seen = appearance(&bocr_vision::downscale(&still, CHECK_WIDTH), &quad);
+                let verdict = mismatch(preview, seen);
+                eprintln!(
+                    "{session} still-{trigger}: preview {preview:?} still {seen:?} -> {verdict:?}"
+                );
+                if verdict.is_some() {
+                    rejected.push(format!("{session}/{trigger}"));
+                }
+            }
+        }
+        // session-1/9 is motion-blurred (the phone moved during the
+        // autofocus wait), session-2/1 dark and out of focus (taken before
+        // the camera settled); the other 18 stills are good.
+        assert_eq!(rejected, ["session-1/9", "session-2/1"]);
+    }
 }

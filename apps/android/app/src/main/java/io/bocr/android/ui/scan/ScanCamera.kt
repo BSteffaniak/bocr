@@ -175,16 +175,35 @@ class ScanCamera(private val context: Context, private val sink: FrameSink) {
         }
     }
 
+    /** A request that arrived while another still was in flight (the latest wins). */
+    private val queued = java.util.concurrent.atomic.AtomicReference<ULong?>(null)
+
     /**
-     * Takes a still for [triggerId]. Only one still is in flight: returns false (and drops
-     * the request) while another is pending.
+     * Takes a still for [triggerId]. One still is in flight at a time: a request arriving
+     * meanwhile is queued (the latest replaces an older queued one) and taken right after.
      */
     fun takeStill(triggerId: ULong): Boolean {
         val capture = imageCapture ?: return false
-        if (!stillInFlight.compareAndSet(false, true)) return false
+        if (!stillInFlight.compareAndSet(false, true)) {
+            queued.getAndSet(triggerId)?.let { dropped ->
+                Log.i(TAG, "camera.still_superseded trigger=$dropped by=$triggerId")
+            }
+            return true
+        }
         sink.stillInFlightChanged(true)
         focusThen { shoot(capture, triggerId) }
         return true
+    }
+
+    /** After a still finishes: frees the camera and takes a queued request, if any. */
+    private fun stillFinished() {
+        stillInFlight.set(false)
+        val next = queued.getAndSet(null)
+        if (next != null) {
+            takeStill(next)
+        } else {
+            sink.stillInFlightChanged(false)
+        }
     }
 
     /**
@@ -230,15 +249,13 @@ class ScanCamera(private val context: Context, private val sink: FrameSink) {
                     sink.stillFailed(triggerId, error.message ?: "still could not be read")
                 } finally {
                     image.close()
-                    stillInFlight.set(false)
-                    sink.stillInFlightChanged(false)
+                    stillFinished()
                 }
             }
 
             override fun onError(exception: ImageCaptureException) {
-                stillInFlight.set(false)
-                sink.stillInFlightChanged(false)
                 sink.stillFailed(triggerId, exception.message ?: "capture failed")
+                stillFinished()
             }
         })
     }

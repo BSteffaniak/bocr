@@ -17,7 +17,8 @@ class ScanGuidanceTest {
         hint: CaptureHintFfi? = null,
         tip: CaptureHintFfi? = null,
         side: PageSideFfi = PageSideFfi.SINGLE,
-    ) = RegionFeedbackFfi(side, QuadFfi(List(8) { 0f }), state, hint, tip, label)
+        whereMissing: String? = null,
+    ) = RegionFeedbackFfi(side, QuadFfi(List(8) { 0f }), state, hint, tip, emptyList(), whereMissing, label)
 
     private fun overlay(vararg regions: RegionFeedbackFfi) = OverlayState(1280, 720, regions.toList())
 
@@ -42,6 +43,12 @@ class ScanGuidanceTest {
     fun partialPageAsksForTheRestWithTheTip() {
         val line = guidance(overlay(region(RegionStateFfi.PARTIAL, "57", tip = CaptureHintFfi.MOVE_BACK)))!!
         assertTrue(line.text, line.text.startsWith("Got part of p. 57 — show the rest"))
+    }
+
+    @Test
+    fun partialPageSaysWhereTheUnreadPartIs() {
+        val line = guidance(overlay(region(RegionStateFfi.PARTIAL, "7", whereMissing = "left side")))!!
+        assertEquals("Got most of p. 7 — move your hand off the left side and hold still", line.text)
     }
 
     @Test

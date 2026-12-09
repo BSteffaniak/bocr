@@ -110,7 +110,7 @@ Principles:
 ### 4.2 Per analysis frame (target < 25 ms on a flagship, done in Rust)
 1. Downscale to about 480 px wide, then edge map (Canny) → contours → largest convex quads.
    - Fallback when the page fills the frame: estimate the text-block bounding box from connected components.
-2. **Spread detection**: an aspect ratio near 1.3–1.6 together with a gutter (a vertical band of shading or a projection minimum near the centre) means two pages. Split into left and right regions.
+2. **Gutter and spread detection** (`gutter.rs`): every outline is searched for a gutter, not only spread-shaped ones: a text-free (possibly slanted) gap between two text blocks with spine shading or misaligned rows, or a shading valley before a blank page. The main page is cut there. A partly visible neighbour page is dropped unless its text is at least 30% as wide as the main page's (then it is its own Left/Right region); blank neighbours are always dropped. In real captures the neighbour strip was the main cause of garbled text (two columns read as one).
 3. **Camera displacement** between consecutive frames, estimated by aligning row and column brightness profiles (`bocr_vision::estimate_shift`), plus the scene change left after compensating it. A plain frame difference cannot be used: on a text page a 2 px hand tremor changes most glyph edges (measured: region difference 13.8 for a 2 px shift, against the old "hold still" limit of 8).
 4. Quality metrics for each region:
    - sharpness (variance of the Laplacian over the text area, normalized to a reference ink/paper contrast)
@@ -124,8 +124,11 @@ Principles:
    - *Sharpest frame*: once steady, waits for a frame near the best sharpness seen while steady, at most 1.2 s.
    - *New view*: nothing captured yet, or since the last still the net displacement reached 15% of the frame width (panning to another part of the page or book) or the scene changed (a page turned).
    - *Re-shoot*: holding still over a view whose page is still partial or poor re-shoots it after 3 s, at most twice.
+   - *Hand moved*: after a partial result, a much smaller scene change (a hand moving off the unread part) counts as a new view, so the next steady frame is captured at once.
+   - *Warm-up*: no automatic capture in the first 1.2 s (the full-resolution stream is still settling focus and exposure).
+   - *Photo check*: each still is compared with the preview frame that triggered it (page brightness and text density at 480 px); a mismatch (motion blur, unsettled exposure) drops it and re-arms the view. On the first real sessions it rejected exactly the 2 bad stills of 20.
    - Content fingerprints are **not** used to skip pages. Dense text pages hash alike, so a fingerprint match could hide a new page.
-7. Emit `FrameFeedback { regions: [quad, state, hint, tip, label], steady }`. Region states are `Settling`, `Ready`, `Processing`, `Accepted` (page complete: move on), `Partial` (captured, show the rest) and `Rejected(hint)`. The scan screen turns this into one guidance line, and stills get an autofocus pass before capture.
+7. Emit `FrameFeedback { regions: [quad, state, hint, tip, label, missing, where_missing], steady }`. `missing` shades, on the live page, the parts no shot has read yet (from per-page coverage, §5.1), and the guidance line says where ("move your hand off the left side"). Region states are `Settling`, `Ready`, `Processing`, `Accepted` (page complete: move on), `Partial` (captured, show the rest) and `Rejected(hint)`. The scan screen turns this into one guidance line, and stills get an autofocus pass before capture.
 8. **Diagnostics and the feedback loop** (on by default in debug builds, toggled in Settings): each session records every frame's metrics and decision, every still and the regions it was cut into, the rectified and OCR images, each shot's OCR result, what the user was told, and, once its OCR is done, the pages as stitched from all their shots. Debug builds paired by `scripts/android.sh share` send each finished session to a TLS receiver on the developer's machine (`target/feedback/inbox`); `bocr replay` re-runs a recorded session through the current code. See `apps/android/README.md`.
 
 ### 4.3 Per still capture (background worker pool)
@@ -154,6 +157,8 @@ Engine pool: `max(1, cores − 2)` Tesseract handles, each with its own thread (
 The ordering layer has to handle scans that arrive out of order, skipped pages, revisits and multiple shots of one page.
 
 ### 5.1 Identity: which observations show the same physical page?
+
+**Hand-on-page capture** is a normal flow: rest a hand on the page, capture what is visible, move the hand onto the part already captured, capture again. Still processing masks hands and fingers (`ProcessedPage.occluded`, light and dark skin); OCR drops words under them and marks lines cut there (`OcrLine.cut_start`/`cut_end`); identity does not treat hand-cut lines as different text; fusion joins the visible parts. `bocr_ordering::page_coverage` says per page whether every line has been read cleanly in some shot (`done`) and where, in the latest shot, text is still unread.
 - Text fingerprint: MinHash over word 5-shingles of the OCR body text, plus the parsed printed number and the header text.
 - Two observations are the **same page** if their Jaccard similarity is ≥ 0.5, **or** they have the same printed number together with a compatible header and Jaccard ≥ 0.2. This tolerates bad shots.
 - The result is a cluster of observations per physical page. The best shot gives the image and the base text.
