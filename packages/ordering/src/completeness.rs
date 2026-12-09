@@ -100,6 +100,11 @@ fn ends_paragraph(text: &str, line_length: usize) -> bool {
 /// Estimates how completely each captured page's text was captured, from
 /// the solved book alone (see [`Completeness`] for the measures).
 ///
+/// A page whose top and bottom were seen
+/// ([`PageSlot::top_seen`](bocr_ordering_models::PageSlot::top_seen),
+/// `bottom_seen`) and whose text is clean ([`page_text_clean`]) is
+/// vertically complete whatever its line count.
+///
 /// Use it to tell the user "p. 57: about 60% captured, show the rest".
 /// Pages without any text (blank or illustration captures) have no entry,
 /// and neither has any page when the book has fewer than
@@ -176,11 +181,14 @@ pub fn completeness(book: &OrderedBook) -> BTreeMap<PageKey, Completeness> {
         } else {
             ratio(full, 1)
         };
-        let vertical = if chapter_end {
-            1.0
-        } else {
-            snap(ratio(page.lines.len(), 1) / expected)
-        };
+        // Its top and bottom were seen and every line between reads well:
+        // nothing is missing, however few lines it has.
+        let vertical =
+            if chapter_end || (page.top_seen && page.bottom_seen && page_text_clean(page)) {
+                1.0
+            } else {
+                snap(ratio(page.lines.len(), 1) / expected)
+            };
         let horizontal = snap(ratio(typical_line(page), line_length));
         out.insert(
             page.key,

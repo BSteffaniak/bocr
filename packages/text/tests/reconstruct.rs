@@ -35,6 +35,8 @@ fn page(key: PageKey, label: u32, lines: &[&str]) -> Slot {
             })
             .collect(),
         suspect_lines: 0,
+        top_seen: false,
+        bottom_seen: false,
     })
 }
 

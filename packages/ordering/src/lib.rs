@@ -279,24 +279,14 @@ pub fn solve(observations: &[Observation], overrides: &[OrderOverride]) -> Order
         if excluded.contains_key(&c) {
             continue;
         }
-        let shots: Vec<&Observation> = members.iter().map(|m| observations[*m]).collect();
-        let best = preferred.get(&c).copied().unwrap_or_else(|| {
-            shots
-                .iter()
-                .max_by(|a, b| {
-                    a.quality_score
-                        .total_cmp(&b.quality_score)
-                        .then(b.id.cmp(&a.id))
-                })
-                .map_or(0, |o| o.id)
-        });
-        let hashes: Vec<&[u64]> = members
-            .iter()
-            .map(|m| fingerprints[*m].word_hashes.as_slice())
-            .collect();
-        let lines = fusion::fuse_hashed(&shots, best, &hashes);
         page_of_cluster[c] = Some(pages.len());
-        pages.push(Page::new(&shots, best, lines, user_labels.get(&c).copied()));
+        pages.push(build_page(
+            &observations,
+            &fingerprints,
+            members,
+            preferred.get(&c).copied(),
+            user_labels.get(&c).copied(),
+        ));
     }
     let page_of_obs: Vec<Option<usize>> = observations
         .iter()
@@ -339,6 +329,50 @@ pub fn solve(observations: &[Observation], overrides: &[OrderOverride]) -> Order
         &plan.acknowledged,
         conflicts,
     )
+}
+
+/// The page of cluster `members` (indices into `observations`): its text
+/// fused from the shots read by the newest pipeline among them (older ones
+/// count for its labels only), best shot `preferred` or the best text shot.
+fn build_page(
+    observations: &[&Observation],
+    fingerprints: &[Fingerprint],
+    members: &[usize],
+    preferred: Option<ObservationId>,
+    user_label: Option<PageLabel>,
+) -> Page {
+    let shots: Vec<&Observation> = members.iter().map(|m| observations[*m]).collect();
+    let newest = shots.iter().map(|o| o.pipeline_version).max().unwrap_or(0);
+    let text_members: Vec<usize> = members
+        .iter()
+        .copied()
+        .filter(|m| observations[*m].pipeline_version == newest)
+        .collect();
+    let text_shots: Vec<&Observation> = text_members.iter().map(|m| observations[*m]).collect();
+    let best_text = text_shots
+        .iter()
+        .max_by(|a, b| {
+            a.quality_score
+                .total_cmp(&b.quality_score)
+                .then(b.id.cmp(&a.id))
+        })
+        .map_or(0, |o| o.id);
+    let best = preferred.unwrap_or(best_text);
+    let base = if text_shots.iter().any(|o| o.id == best) {
+        best
+    } else {
+        best_text
+    };
+    let hashes: Vec<&[u64]> = text_members
+        .iter()
+        .map(|m| fingerprints[*m].word_hashes.as_slice())
+        .collect();
+    let lines = fusion::fuse_hashed(&text_shots, base, &hashes);
+    let (top_seen, bottom_seen) = coverage::ends_seen(&lines, &text_shots);
+    let mut page = Page::new(&shots, best, lines, user_label);
+    page.top_seen = top_seen;
+    page.bottom_seen = bottom_seen;
+    page
 }
 
 fn apply_pins(
@@ -440,6 +474,8 @@ fn build_book(
             suspect_lines: u32::try_from(lines.iter().filter(|line| line.suspect).count())
                 .unwrap_or(u32::MAX),
             lines,
+            top_seen: page.top_seen,
+            bottom_seen: page.bottom_seen,
         }));
         issues.extend(page_issues(page, p, position));
         let Some(label) = p.label else { continue };

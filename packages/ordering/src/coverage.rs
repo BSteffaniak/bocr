@@ -1,6 +1,7 @@
 //! Per-page coverage for the live scan view: which parts of a page are still
 //! unread, in the frame of the page's most recent shot.
 
+use bocr_ocr_models::MarginPosition;
 use bocr_ordering_models::{FusedLine, NormRect, Observation, PageCoverage, PageRegion, PageSlot};
 
 use crate::completeness::{COMPLETE_ENOUGH, Completeness, page_text_clean};
@@ -16,6 +17,52 @@ pub const COVERAGE_COLUMNS: usize = 16;
 /// Lines above the first and below the last fused line that the grid also
 /// samples (text hidden under a hand there in every shot).
 const MARGIN_LINES: f32 = 1.5;
+
+/// Positions (fused-line units beyond the first or last line) where a shot
+/// must show the page's margin, inside its page image and not under a hand,
+/// for that end of the page to count as seen (see [`ends_seen`]).
+const END_MARGIN: [f32; 2] = [0.9, 1.4];
+
+/// Whether the top and the bottom of a page were seen by `shots` (the shots
+/// its `lines` were fused from): for each end, some shot read the line at
+/// that end (first or last) and showed what lies beyond it — the page
+/// number in that margin, a running head (top), or the margin itself:
+/// [`END_MARGIN`] lines beyond the line, across the text column, inside
+/// its page image and not occluded.
+#[must_use]
+pub fn ends_seen(lines: &[FusedLine], shots: &[&Observation]) -> (bool, bool) {
+    let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+        return (false, false);
+    };
+    let reads = |line: &FusedLine, shot: &Observation| {
+        line.readings.iter().any(|r| r.observation == shot.id)
+    };
+    let number_at = |shot: &Observation, position: MarginPosition| {
+        shot.printed_number
+            .as_ref()
+            .is_some_and(|number| number.position == position)
+    };
+    let margin = |shot: &Observation, u: f32, sign: f32| {
+        Frame::new(shot, lines).is_some_and(|frame| {
+            END_MARGIN.iter().all(|offset| {
+                [0.2, 0.5, 0.8]
+                    .iter()
+                    .all(|&v| frame.sight(sign.mul_add(*offset, u), v) == Sight::Seen)
+            })
+        })
+    };
+    let last_u = ratio(lines.len() - 1, 1);
+    let top = shots.iter().any(|shot| {
+        reads(first, shot)
+            && (shot.header_text.is_some()
+                || number_at(shot, MarginPosition::Header)
+                || margin(shot, 0.0, -1.0))
+    });
+    let bottom = shots.iter().any(|shot| {
+        reads(last, shot) && (number_at(shot, MarginPosition::Footer) || margin(shot, last_u, 1.0))
+    });
+    (top, bottom)
+}
 
 /// A rectangle in the page's common `(u, v)` coordinates (fused-line units
 /// down, text-column fraction across; see [`crate::geometry`]).
@@ -54,8 +101,11 @@ struct Area {
 ///   off the page or blank, never missing.
 ///
 /// [`PageCoverage::done`] is true when `missing` is empty, the page's text
-/// is clean ([`page_text_clean`]: lines, few suspect ones, none cut) and its
-/// completeness, when known, is at least [`COMPLETE_ENOUGH`]. `missing` can
+/// is clean ([`page_text_clean`]: lines, few suspect ones, none cut) and the
+/// page is complete: its top and bottom were seen
+/// ([`PageSlot::top_seen`](bocr_ordering_models::PageSlot::top_seen),
+/// `bottom_seen`), else its completeness estimate, when known, is at least
+/// [`COMPLETE_ENOUGH`]. `missing` can
 /// be empty while the page is not done (completeness too low: where the
 /// rest is cannot be told), and is empty when no member has a known page
 /// size or the reference shot read none of the page's lines.
@@ -78,7 +128,10 @@ pub fn page_coverage(
         .max_by_key(|o| (o.seq, o.id))
         .map_or(page.key, |o| o.id);
     let clean = page_text_clean(page);
-    let complete = completeness.is_none_or(|c| c.fraction >= COMPLETE_ENOUGH);
+    // Both ends seen: nothing lies above or below the fused lines, whatever
+    // the line-count estimate says (chapter openers, short pages).
+    let complete = (page.top_seen && page.bottom_seen)
+        || completeness.is_none_or(|c| c.fraction >= COMPLETE_ENOUGH);
     let frames: Vec<Frame<'_>> = members
         .iter()
         .filter_map(|observation| Frame::new(observation, &page.lines))

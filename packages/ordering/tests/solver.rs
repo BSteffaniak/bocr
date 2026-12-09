@@ -1009,3 +1009,84 @@ fn assert_repeated_phrases_apart(confidence: f32) {
         "{max:?}"
     );
 }
+
+/// Shots read by an older pipeline still group with their page and vote
+/// for its label, but when the page has shots of the newest version
+/// present, only those give its text.
+#[test]
+fn old_pipeline_shots_give_no_text_beside_newer_ones() {
+    let mut old = manual(1, SpreadSide::Single, 1, Some(12), PAGE_A);
+    // The old pipeline mixed a neighbour page's text into the lines.
+    for line in &mut old.body {
+        line.words.push(OcrWord {
+            text: "neighbour".to_owned(),
+            confidence: 95.0,
+            bbox: BBox::default(),
+        });
+    }
+    old.quality_score = 0.99;
+    let mut new = manual(2, SpreadSide::Single, 2, Some(12), PAGE_A);
+    new.pipeline_version = 1;
+    new.quality_score = 0.5;
+    let solved = solve(&[old.clone(), new], &[]);
+    let pages: Vec<&PageSlot> = solved.pages().collect();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].members, [1, 2]);
+    assert_eq!(
+        pages[0].text(),
+        PAGE_A.lines().map(str::trim).collect::<Vec<_>>().join("\n")
+    );
+    assert!(
+        pages[0]
+            .lines
+            .iter()
+            .all(|l| l.readings.iter().all(|r| r.observation == 2))
+    );
+    // Alone, the old shot still gives the page its text.
+    let alone = solve(&[old], &[]);
+    assert!(alone.pages().next().unwrap().text().contains("neighbour"));
+}
+
+/// A short page (a chapter opener) whose top and bottom were seen and whose
+/// text is clean is complete, however few lines it has; without its ends
+/// seen it is compared with the book's full pages.
+#[test]
+fn short_page_with_both_ends_seen_is_complete() {
+    let full = |id: i64, value: u32| {
+        let text: Vec<String> = (0..30)
+            .map(|i| format!("the keeper walked along line {i} of page {value} toward the harbor"))
+            .collect();
+        manual(id, SpreadSide::Single, id, Some(value), &text.join("\n"))
+    };
+    let mut shots: Vec<Observation> = (1..=6)
+        .map(|i| full(i, 10 + u32::try_from(i).unwrap()))
+        .collect();
+    let mut opener = manual(7, SpreadSide::Single, 7, Some(17), PAGE_A);
+    opener.header_text = Some("CHAPTER TWO".to_owned());
+    shots.push(opener.clone());
+    let book = solve(&shots, &[]);
+    let page = book.page_of(7).unwrap();
+    assert!(page.top_seen && page.bottom_seen, "{page:?}");
+    let complete = bocr_ordering::completeness(&book);
+    assert!(
+        (complete[&page.key].fraction - 1.0).abs() < f32::EPSILON,
+        "{:?}",
+        complete[&page.key]
+    );
+    let coverage = bocr_ordering::page_coverage(page, &shots, complete.get(&page.key));
+    assert!(coverage.done, "{coverage:?}");
+    // No running head and no page number: ends unknown, the estimate rules.
+    opener.header_text = None;
+    opener.printed_number = None;
+    shots.pop();
+    shots.push(opener);
+    let book = solve(&shots, &[]);
+    let page = book.page_of(7).unwrap();
+    assert!(!page.top_seen && !page.bottom_seen);
+    let complete = bocr_ordering::completeness(&book);
+    assert!(
+        complete[&page.key].fraction < 1.0,
+        "{:?}",
+        complete[&page.key]
+    );
+}

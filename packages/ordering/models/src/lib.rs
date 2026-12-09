@@ -301,6 +301,16 @@ pub struct PageSlot {
     pub lines: Vec<FusedLine>,
     /// Number of `lines` that are [`FusedLine::suspect`] after fusing all shots.
     pub suspect_lines: u32,
+    /// Whether some shot that contributed text showed the top of the page above its first
+    /// line: a running head or page number at the top, or the margin above the first line
+    /// inside its page image and not under a hand. Nothing of the page lies above `lines`.
+    #[serde(default)]
+    pub top_seen: bool,
+    /// Whether some shot that contributed text showed the bottom of the page below its last
+    /// line: the page number at the bottom, or the margin below the last line inside its
+    /// page image and not under a hand. Nothing of the page lies below `lines`.
+    #[serde(default)]
+    pub bottom_seen: bool,
 }
 
 impl PageSlot {

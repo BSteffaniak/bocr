@@ -330,3 +330,119 @@ fn occluded_shot_joins_its_page_across_replays() {
         assert_eq!(members(1), Some(vec![1, 2, 3, 4, 5, 6, 7, 8]), "{sessions}");
     }
 }
+
+/// Both scan sessions of the book as the app holds them: session 1 read by
+/// the old pipeline (version 0, its recorded readings: neighbour text mixed
+/// in) and session 3 by the current one (version 1). Stills are per
+/// session and trigger (a spread's two sides share one).
+fn both_sessions(dir: &Path) -> Vec<Observation> {
+    let mut shots = Vec::new();
+    for (session, sessions, version) in [(1_i64, "session-1", 0_u32), (3, "session-3", 1)] {
+        for trigger in 1..=40_i64 {
+            for side in ["single", "left", "right"] {
+                let path = dir.join(format!("{sessions}/reading-{trigger}-{side}.json"));
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                let mut recorded: serde_json::Value =
+                    serde_json::from_str(&text).expect("reading json");
+                let id = recorded["observation_id"].as_i64().expect("observation id");
+                let reading: PageReading =
+                    serde_json::from_value(recorded["reading"].take()).expect("page reading");
+                shots.push(Observation {
+                    id,
+                    seq: u64::try_from(id).unwrap_or(0),
+                    session_id: session,
+                    still_id: session * 1000 + trigger,
+                    side: match side {
+                        "left" => SpreadSide::Left,
+                        "right" => SpreadSide::Right,
+                        _ => SpreadSide::Single,
+                    },
+                    printed_number: reading.printed_number.clone(),
+                    header_text: reading.header_text.clone(),
+                    body: reading.body().cloned().collect::<Vec<OcrLine>>(),
+                    quality_score: reading.quality.score,
+                    grade: reading.quality.grade,
+                    occluded: reading.occluded.clone(),
+                    page_size: (reading.ocr.width, reading.ocr.height),
+                    pipeline_version: version,
+                });
+            }
+        }
+    }
+    shots
+}
+
+/// The user scanned the book again (session 3) into the same book as
+/// session 1. Each page's text comes from the newest pipeline's shots only;
+/// the old shots still group with their pages. Page 5 (a chapter opener,
+/// read cleanly, top and bottom seen) is done without "show the rest".
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn rescan_into_the_same_book() {
+    let Some(dir) = book_dir() else { return };
+    if !dir.join("session-3").is_dir() {
+        return;
+    }
+    let shots = both_sessions(&dir);
+    let book = solve(&shots, &[]);
+    let complete = completeness(&book);
+    let version = |id: i64| {
+        shots
+            .iter()
+            .find(|o| o.id == id)
+            .map_or(0, |o| o.pipeline_version)
+    };
+    for page in book.pages() {
+        let coverage = page_coverage(page, &shots, complete.get(&page.key));
+        let unclear = page.lines.iter().filter(|l| !l.is_clean()).count();
+        println!(
+            "page {:?} members {:?} lines {} unclear {unclear} top {} bottom {} completeness {:?} done {} where {:?}",
+            page.label.map(|l| l.value),
+            page.members,
+            page.lines.len(),
+            page.top_seen,
+            page.bottom_seen,
+            complete.get(&page.key).map(|c| c.fraction),
+            coverage.done,
+            coverage.where_missing
+        );
+        // Text only from the newest pipeline's shots of the page.
+        let newest = page
+            .members
+            .iter()
+            .map(|id| version(*id))
+            .max()
+            .unwrap_or(0);
+        for line in &page.lines {
+            assert!(
+                line.readings
+                    .iter()
+                    .all(|r| version(r.observation) == newest),
+                "{line:?}"
+            );
+        }
+    }
+    for (number, shot) in [(5, 22), (6, 29), (7, 31)] {
+        let page = book.page_of(shot).expect("page");
+        let fused = page.text();
+        if let Some(truth) = truth(&dir, number) {
+            println!("page {number} WER {:.4}", wer(&truth, &fused));
+        }
+    }
+    let page_7 = book.page_of(31).expect("page 7");
+    assert!(page_7.members.contains(&14) && page_7.members.contains(&15));
+    assert!(!page_7.text().contains("extreme |"), "{}", page_7.text());
+    if let Some(truth) = truth(&dir, 7) {
+        // Its residual errors are first letters both session-3 shots lost
+        // at the curled inner margin (lines still cut, page not done).
+        assert!(wer(&truth, &page_7.text()) <= 0.02);
+    }
+    let page_5 = book.page_of(22).expect("page 5");
+    assert!(page_5.members.contains(&1), "{:?}", page_5.members);
+    assert!(page_5.top_seen && page_5.bottom_seen);
+    let coverage = page_coverage(page_5, &shots, complete.get(&page_5.key));
+    assert!(coverage.done, "{coverage:?}");
+    assert!(complete.get(&page_5.key).is_none_or(|c| c.fraction >= 1.0));
+}

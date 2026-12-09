@@ -35,6 +35,11 @@ pub struct Page {
     /// Whether the text reads like the book (most alphabetic words are
     /// dictionary words). Junk captures are not given inferred labels.
     pub wordlike: bool,
+    /// Whether a text shot showed the top of the page (see
+    /// `PageSlot::top_seen`).
+    pub top_seen: bool,
+    /// Whether a text shot showed the bottom of the page.
+    pub bottom_seen: bool,
 }
 
 impl Page {
@@ -76,6 +81,8 @@ impl Page {
             right_shots: count_side(members, SpreadSide::Right),
             user_label,
             wordlike: is_wordlike(&text),
+            top_seen: false,
+            bottom_seen: false,
         }
     }
 
