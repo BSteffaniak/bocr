@@ -1208,3 +1208,24 @@ fn unreadable_shot_with_matching_lines_joins_its_page() {
     assert_eq!(slot.label, Some(PageLabel::arabic(8)));
     assert_eq!(slot.text(), text.join("\n"));
 }
+
+/// A view caught mid page-turn: pieces of two pages, read Poor, no number.
+/// Its text is all on those pages, so it is set aside rather than becoming a
+/// third page; read Good, the same shot is kept (it may be all a page has).
+#[test]
+fn a_poor_shot_of_two_pages_pieces_is_set_aside() {
+    let a = manual(1, SpreadSide::Single, 1, Some(5), PAGE_A);
+    let b = manual(2, SpreadSide::Single, 2, Some(6), PAGE_B);
+    let pieces = "xq the keeper walked slowly along\n\
+        zz the lamp room where the old\n\
+        his sister had written it in\n\
+        he read it twice and then";
+    let mut turn = manual(3, SpreadSide::Single, 3, None, pieces);
+    turn.grade = QualityGrade::Poor;
+    let book = solve(&[a.clone(), b.clone(), turn.clone()], &[]);
+    assert_eq!(book.unplaced, [3]);
+    assert_eq!(book.pages().count(), 2);
+    turn.grade = QualityGrade::Good;
+    let book = solve(&[a, b, turn], &[]);
+    assert!(!book.unplaced.contains(&3));
+}

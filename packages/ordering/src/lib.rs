@@ -251,6 +251,114 @@ fn latest_per_cluster<T: Copy + PartialEq>(
         .collect()
 }
 
+/// Share of a stray shot's readable word triples found on other pages from
+/// which it is set aside.
+///
+/// A stray shot forms a page alone, read [`QualityGrade::Poor`], with no page
+/// number read with certainty: a view caught mid page-turn (pieces of two
+/// pages) or a scrap of a page it could not join. Readable triples are three
+/// dictionary words in a row. Real pages share at most 12% of their triples
+/// with other pages (session 6); the mid-turn shot 62-83%.
+pub const COVERED_SHARE: f32 = 0.5;
+/// ... and when it has at least this many readable word triples.
+pub const COVERED_MIN_TRIPLES: usize = 5;
+
+/// Readable word triples of one line's words: three dictionary words in a
+/// row, lowercased.
+fn line_triples<'a>(words: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let words: Vec<Option<String>> = words
+        .map(|word| {
+            bocr_lexicon::is_word(word).then(|| {
+                word.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+        })
+        .collect();
+    words
+        .windows(3)
+        .filter_map(|window| match window {
+            [Some(a), Some(b), Some(c)] => Some(format!("{a} {b} {c}")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Readable word triples of `observation`'s body (see [`line_triples`]).
+fn readable_triples(observation: &Observation) -> BTreeSet<String> {
+    observation
+        .body
+        .iter()
+        .flat_map(|line| line_triples(line.words.iter().map(|word| word.text.as_str())))
+        .collect()
+}
+
+/// Clusters (by index) of one shot that [`COVERED_SHARE`] sets aside.
+fn covered_strays(
+    observations: &[&Observation],
+    clusters: &[Vec<usize>],
+    named: &BTreeSet<ObservationId>,
+) -> BTreeSet<usize> {
+    let candidates: Vec<(usize, BTreeSet<String>)> = clusters
+        .iter()
+        .enumerate()
+        .filter_map(|(c, members)| {
+            let [only] = members.as_slice() else {
+                return None;
+            };
+            let observation = observations[*only];
+            let numbered = observation
+                .printed_number
+                .as_ref()
+                .is_some_and(|number| number.confidence >= UNREADABLE_LABEL_CONFIDENCE);
+            if numbered
+                || observation.grade != QualityGrade::Poor
+                || named.contains(&observation.id)
+            {
+                return None;
+            }
+            let triples = readable_triples(observation);
+            (triples.len() >= COVERED_MIN_TRIPLES).then_some((c, triples))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    let per_cluster: Vec<BTreeSet<String>> = clusters
+        .iter()
+        .map(|members| {
+            members
+                .iter()
+                .flat_map(|m| readable_triples(observations[*m]))
+                .collect()
+        })
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|(c, triples)| {
+            let elsewhere = triples
+                .iter()
+                .filter(|triple| {
+                    per_cluster
+                        .iter()
+                        .enumerate()
+                        .any(|(other, set)| other != *c && set.contains(*triple))
+                })
+                .count();
+            #[allow(clippy::cast_precision_loss)] // triple counts are small
+            let share = elsewhere as f32 / triples.len() as f32;
+            if share >= COVERED_SHARE {
+                log::debug!(
+                    "ordering.covered_stray observation={} share={share:.2}",
+                    observations[clusters[*c][0]].id
+                );
+                return true;
+            }
+            false
+        })
+        .map(|(c, _)| c)
+        .collect()
+}
+
 /// Solves the book: page identity, fused text, labels, order, gaps and issues.
 ///
 /// Pure and deterministic; the order of `observations` and
@@ -294,16 +402,18 @@ pub fn solve(observations: &[Observation], overrides: &[OrderOverride]) -> Order
     let mut pages = Vec::new();
     let named = plan.named();
     let mut unplaced = Vec::new();
+    let covered = covered_strays(&observations, &clusters, &named);
     for (c, members) in clusters.iter().enumerate() {
         if excluded.contains_key(&c) {
             continue;
         }
-        // Mostly unreadable shots that joined no readable one make no page.
-        if members.iter().all(|m| fingerprints[*m].unreadable)
+        // A stray shot whose text is all on other pages adds nothing; mostly
+        // unreadable shots that joined no readable one make no page.
+        let unreadable = members.iter().all(|m| fingerprints[*m].unreadable)
             && members
                 .iter()
-                .all(|m| !named.contains(&observations[*m].id))
-        {
+                .all(|m| !named.contains(&observations[*m].id));
+        if covered.contains(&c) || unreadable {
             unplaced.extend(members.iter().map(|m| observations[*m].id));
             continue;
         }
@@ -358,9 +468,7 @@ pub fn solve(observations: &[Observation], overrides: &[OrderOverride]) -> Order
         conflicts,
     );
     unplaced.sort_unstable();
-    if !unplaced.is_empty() {
-        log::debug!("ordering.unplaced count={}", unplaced.len());
-    }
+    log::debug!("ordering.unplaced count={}", unplaced.len());
     book.unplaced = unplaced;
     book
 }
