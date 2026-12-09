@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use bocr_vision::models::{CaptureHint, GrayImage, PageSide, Point, ProcessedPage, Quad};
 use bocr_vision::{
-    AnalyzerConfig, FrameAnalyzer, ProcessConfig, cut_text_lines, decode_image, detect_pages,
+    AnalyzerConfig, FrameAnalyzer, ProcessConfig, check_edges, decode_image, detect_pages,
     downscale, process_still,
 };
 
@@ -376,67 +376,132 @@ fn recorded_preview(dir: &Path, id: u32, still: &GrayImage) -> GrayImage {
     )
 }
 
-/// Cut lines on the region sides that are not the frame border (where text running off the
-/// frame is the photo's limit, not the region's).
-fn inner_cuts(still: &GrayImage, quad: &Quad) -> usize {
-    let (left, right) = cut_text_lines(still, quad);
+/// Session 4 (hand-on-page use): captures 1, 2 and 9 show the floor, not a page.
+const SESSION_4: [u32; 17] = [3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+
+/// Region sides where the photo itself limits the margin, checked by eye: an arm covers the
+/// line starts (session 3 capture 18, left) or the page runs to the frame edge (session 4
+/// capture 8, right).
+const LIMITED_SIDES: [(&str, u32, usize); 2] = [("session-3", 18, 0), ("session-4", 8, 1)];
+
+/// Paper margin every region side keeps beyond the text (fraction of the region width) where
+/// the gutter gap or the photo leaves room: half of a narrow gutter gap can be ~1.1%.
+const MIN_CLEARANCE: f32 = 0.01;
+
+fn sessions() -> Vec<(&'static str, Vec<u32>)> {
+    vec![
+        ("session-1", SESSION_1.to_vec()),
+        ("session-3", SESSION_3.collect()),
+        ("session-4", SESSION_4.to_vec()),
+    ]
+}
+
+/// Whether side `k` (0 left, 1 right) of a quad lies on the frame border.
+fn at_border(quad: &Quad, k: usize) -> bool {
     let [tl, tr, br, bl] = quad.corners;
-    let at_border = |a: f32, b: f32| (a <= 0.02 && b <= 0.02) || (a >= 0.98 && b >= 0.98);
-    let left = if at_border(tl.x, bl.x) { 0 } else { left };
-    let right = if at_border(tr.x, br.x) { 0 } else { right };
-    left.max(right)
+    if k == 0 {
+        tl.x <= 0.02 && bl.x <= 0.02
+    } else {
+        tr.x >= 0.98 && br.x >= 0.98
+    }
 }
 
 #[test]
 #[ignore = "needs local recorded fixtures"]
-fn regions_never_cut_the_letters_at_the_gutter() {
+fn regions_keep_a_margin_and_stop_at_the_gutter() {
     let fast = ProcessConfig {
         dewarp: false,
         deskew: false,
         background_normalize: false,
         ..ProcessConfig::default()
     };
-    for (name, ids) in [
-        ("session-1", SESSION_1.to_vec()),
-        ("session-3", SESSION_3.collect::<Vec<_>>()),
-    ] {
+    for (name, ids) in sessions() {
         let Some(dir) = session_named(name) else {
             continue;
         };
         for id in ids {
             let still = still(&dir, id);
-            let recorded: Vec<usize> = recorded_request(&dir, id)
-                .iter()
-                .map(|(_, q)| inner_cuts(&still, q))
-                .collect();
             // Live: the analyzer on the preview, then the still cut with its regions.
             let frame = recorded_preview(&dir, id, &still);
             let analysis = FrameAnalyzer::default().analyze(&frame, 0);
             let regions: Vec<(PageSide, Quad)> =
                 analysis.regions.iter().map(|r| (r.side, r.quad)).collect();
             let pages = process_still(&still, &regions, &fast).expect("process");
-            let live: Vec<usize> = pages.iter().map(|p| inner_cuts(&still, &p.quad)).collect();
-            let detected: Vec<usize> = detect_pages(&still)
-                .regions
+            let recorded: Vec<[bocr_vision::SideCheck; 2]> = recorded_request(&dir, id)
                 .iter()
-                .map(|(_, q)| inner_cuts(&still, q))
+                .map(|(_, q)| check_edges(&still, q))
                 .collect();
-            println!(
-                "{name} capture {id}: cut lines recorded request {recorded:?} -> live {live:?}, \
-                 detect_pages {detected:?}"
-            );
-            for cuts in live.iter().chain(&detected) {
-                assert!(
-                    *cuts <= MAX_CUT_LINES,
-                    "{name} capture {id}: {cuts} lines cut"
-                );
+            for page in &pages {
+                let checks = check_edges(&still, &page.quad);
+                println!("{name} capture {id}: recorded {recorded:?}\n    -> live {checks:?}");
+                for (k, check) in checks.iter().enumerate() {
+                    if at_border(&page.quad, k) || LIMITED_SIDES.contains(&(name, id, k)) {
+                        continue;
+                    }
+                    let side = if k == 0 { "left" } else { "right" };
+                    assert!(
+                        check.cut_lines <= MAX_CUT_LINES,
+                        "{name} capture {id} {side}: {check:?}"
+                    );
+                    assert!(
+                        !check.neighbour_ink,
+                        "{name} capture {id} {side}: {check:?}"
+                    );
+                    assert!(
+                        check.clearance.is_none_or(|c| c >= MIN_CLEARANCE),
+                        "{name} capture {id} {side}: {check:?}"
+                    );
+                }
+            }
+            // Pages detected on the still alone (no live regions): no cut letters.
+            for (_, quad) in detect_pages(&still).regions {
+                let checks = check_edges(&still, &quad);
+                for (k, check) in checks.iter().enumerate() {
+                    if !at_border(&quad, k) && !LIMITED_SIDES.contains(&(name, id, k)) {
+                        assert!(
+                            check.cut_lines <= MAX_CUT_LINES,
+                            "{name} capture {id} detect_pages: {checks:?}"
+                        );
+                    }
+                }
             }
         }
     }
-    // The capture reported cut: "vomen", "usbands", "emain" on every line of page 7.
-    if let Some(dir) = session_named("session-3") {
-        let still = still(&dir, 11);
-        assert!(inner_cuts(&still, &recorded_request(&dir, 11)[0].1) >= 10);
+    let Some(dir) = session_named("session-4") else {
+        return;
+    };
+    // Page 7 (capture 17) was cut "just past the text": every line looked cut at the start.
+    let page_7 = still(&dir, 17);
+    let frame = recorded_preview(&dir, 17, &page_7);
+    let regions: Vec<(PageSide, Quad)> = FrameAnalyzer::default()
+        .analyze(&frame, 0)
+        .regions
+        .iter()
+        .map(|r| (r.side, r.quad))
+        .collect();
+    let page = &process_still(&page_7, &regions, &fast).expect("process")[0];
+    for check in check_edges(&page_7, &page.quad) {
+        assert!(check.clearance.is_some_and(|c| c >= 0.015), "{check:?}");
+    }
+    // Page 6 shots with page 7 facing on the right (captures 10-16): the recorded regions ran
+    // past the gutter into page 7; now none holds page 7's ink.
+    for id in 10..=16 {
+        let page_6 = still(&dir, id);
+        let frame = recorded_preview(&dir, id, &page_6);
+        let regions: Vec<(PageSide, Quad)> = FrameAnalyzer::default()
+            .analyze(&frame, 0)
+            .regions
+            .iter()
+            .map(|r| (r.side, r.quad))
+            .collect();
+        for page in process_still(&page_6, &regions, &fast).expect("process") {
+            let [_, right] = check_edges(&page_6, &page.quad);
+            assert!(!at_border(&page.quad, 1), "capture {id}: {:?}", page.quad);
+            assert!(
+                !right.neighbour_ink && right.cut_lines == 0,
+                "capture {id}: {right:?}"
+            );
+        }
     }
 }
 
@@ -464,10 +529,7 @@ fn narrow_neighbour_strips_are_not_pages() {
             analysis.regions[0].quad
         );
     }
-    for (name, ids) in [
-        ("session-1", SESSION_1.to_vec()),
-        ("session-3", SESSION_3.collect::<Vec<_>>()),
-    ] {
+    for (name, ids) in sessions() {
         let Some(dir) = session_named(name) else {
             continue;
         };

@@ -46,7 +46,7 @@ pub const fn hamming(a: u64, b: u64) -> u32 {
 /// of `image`.
 #[must_use]
 pub fn region_metrics(image: &GrayImage) -> FrameMetrics {
-    analyze_region(image).metrics
+    analyze_region(image, true).metrics
 }
 
 /// Local-mean window half size used for ink detection in a `w x h` region.
@@ -209,8 +209,9 @@ const MIN_CONTRAST: f32 = 24.0;
 /// Contrast the sharpness is normalized to (dark print on light paper).
 const REFERENCE_CONTRAST: f32 = 160.0;
 
-/// Measures a rectified region.
-pub fn analyze_region(image: &GrayImage) -> RegionStats {
+/// Measures a rectified region (`with_occlusion: false` leaves `occlusion` at 0 for callers
+/// that measure it themselves).
+pub fn analyze_region(image: &GrayImage, with_occlusion: bool) -> RegionStats {
     let (w, h) = (image.width as usize, image.height as usize);
     if w < 8 || h < 8 {
         return RegionStats::default();
@@ -240,7 +241,11 @@ pub fn analyze_region(image: &GrayImage) -> RegionStats {
         brightness: sum as f32 / total,
         clipped: false,
         text_height_px: text.median_height,
-        occlusion: find_occluders_with(image, &ink, &labels).fraction,
+        occlusion: if with_occlusion {
+            find_occluders_with(image, &ink, &labels).fraction
+        } else {
+            0.0
+        },
         text_density: text.density,
     };
     RegionStats {

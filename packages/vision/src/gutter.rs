@@ -120,9 +120,20 @@ pub fn smooth(values: &[f32], radius: usize) -> Vec<f32> {
 /// substantial page is kept (a strip of a few words per line reads as garbage).
 pub const MIN_NEIGHBOUR_TEXT: f32 = 0.65;
 
-/// A full-height text-free gap at least this wide (fraction of the outline width) between two
-/// text blocks is a gutter without further evidence.
+/// A full-height text-free gap at least this wide (fraction of the outline width) between the
+/// main text and a real neighbouring block is a gutter.
 const MIN_WIDE_GAP: f32 = 0.03;
+
+/// Text mass beyond a gap, relative to the main block, from which it is a neighbouring page
+/// rather than specks at a hand's edge (recorded strips: 0.14-0.26; specks: ~0.01).
+const MIN_NEIGHBOUR_MASS: f32 = 0.03;
+
+/// Ranking bonus of a gutter with real facing text over a shading valley on the other side.
+const TEXT_EVIDENCE: f32 = 100.0;
+
+/// Spine shading, as a fraction of the configured minimum, that confirms a gap next to a real
+/// neighbouring block.
+const WEAK_SHADING: f32 = 0.45;
 
 /// Text lines on the two sides of a gap correlate less than this when they belong to two
 /// different pages.
@@ -146,7 +157,7 @@ pub struct Split {
     pub main: MainSide,
     /// Whether the far side holds enough text to be kept as a page region of its own.
     pub keep_other: bool,
-    /// Shading depth (0-255) that confirmed the gutter.
+    /// Evidence used to rank the two sides: shading depth (0-255) plus the neighbour's text.
     pub depth: f32,
 }
 
@@ -242,6 +253,15 @@ impl Layout {
                 .map(|i| (self.runs[i].end, main.start)),
             MainSide::Left => self.runs.get(self.main + 1).map(|r| (main.end, r.start)),
         }
+    }
+
+    /// Text mass beyond the gap on the neighbour's side.
+    fn other_mass(&self, main_side: MainSide) -> f32 {
+        let others = match main_side {
+            MainSide::Right => &self.runs[..self.main],
+            MainSide::Left => &self.runs[self.main + 1..],
+        };
+        others.iter().map(|r| r.mass).sum()
     }
 
     /// Text width beyond the gap on the neighbour's side.
@@ -468,11 +488,16 @@ pub fn find_split(rect: &GrayImage, min_shading: f32) -> Option<Split> {
         let (top, bottom, depth, other_text, main_width) = if let Some((l, lo, hi)) = widest {
             let shading = shading_near(&columns, lo, hi, l.shear);
             let correlation = line_correlation(&columns, lo, hi, l.shear);
-            // Inside one single-column page no text-free gap runs the full height, so a wide
-            // one is a gutter even when the spine is barely shaded and the lines happen to
-            // align with the neighbour's.
+            // Inside one single-column page no text-free gap runs the full height, so a gap
+            // next to a real block of text (not a few specks at a hand's edge) is a gutter
+            // when it is wide, the lines do not continue across it, or the spine is shaded
+            // at all; a clearly shaded spine needs nothing else.
+            let other_mass = l.other_mass(main_side) / l.main().mass.max(1.0);
             let wide = (hi - lo) as f32 >= MIN_WIDE_GAP * w as f32;
-            if !wide && shading < min_shading && correlation > MAX_LINE_CORRELATION {
+            let weak = wide
+                || correlation <= MAX_LINE_CORRELATION
+                || shading >= WEAK_SHADING * min_shading;
+            if shading < min_shading && !(weak && other_mass >= MIN_NEIGHBOUR_MASS) {
                 continue;
             }
             let center = (lo + hi) as f32 / 2.0;
@@ -480,7 +505,15 @@ pub fn find_split(rect: &GrayImage, min_shading: f32) -> Option<Split> {
             (
                 center - half,
                 center + half,
-                shading.max(min_shading),
+                // Ranking: shading and how much of a page lies beyond the gap; facing text is
+                // stronger evidence than any shading valley in a margin (hand shadow, curl).
+                shading
+                    + 20.0 * other_mass.min(1.0)
+                    + if other_mass >= MIN_NEIGHBOUR_MASS {
+                        TEXT_EVIDENCE
+                    } else {
+                        0.0
+                    },
                 l.other_text(main_side),
                 l.main().width() as f32,
             )

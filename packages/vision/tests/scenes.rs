@@ -6,8 +6,8 @@ mod support;
 
 use bocr_vision::models::{CaptureHint, FrameAnalysis, GrayImage, PageSide, Quad};
 use bocr_vision::{
-    AnalyzerConfig, FrameAnalyzer, ProcessConfig, cut_text_lines, decode_image, detect_pages,
-    downscale, encode_jpeg, hamming, process_still,
+    AnalyzerConfig, FrameAnalyzer, ProcessConfig, check_edges, cut_text_lines, decode_image,
+    detect_pages, downscale, encode_jpeg, hamming, process_still,
 };
 use support::{
     Finger, PORTRAIT, PORTRAIT_PAGE, SINGLE_QUAD, SPREAD_QUAD, Scene, neighbour, scaled, shifted,
@@ -506,9 +506,42 @@ fn region_cutting_the_first_letters_is_moved_into_the_gutter_gap() {
             "{quad:?}"
         );
     }
+    // A margin of paper is kept beyond the text (OCR counts lines touching the border as cut).
+    let [left, _] = check_edges(&frame, &quad);
+    assert!(left.clearance.is_some_and(|c| c >= 0.015), "{left:?}");
     // The live analyzer never cuts letters at the gutter either.
     let analysis = analyze(&frame);
     assert_eq!(cut_text_lines(&frame, &analysis.regions[0].quad), (0, 0));
+    for check in check_edges(&frame, &analysis.regions[0].quad) {
+        assert!(check.clearance.is_some_and(|c| c >= 0.015), "{check:?}");
+    }
+}
+
+#[test]
+fn region_reaching_past_the_gutter_is_cut_back_before_the_facing_text() {
+    // A region whose gutter side lies past the gutter, over the facing page's last words of
+    // each line: the still is cut back in the gutter gap, without the facing page's ink.
+    let frame = neighbour_scene(PORTRAIT_PAGE, 34, true, false).render();
+    let [tl, tr, br, bl] = PORTRAIT_PAGE;
+    let past = |a: (f32, f32), b: (f32, f32)| (a.0 - (b.0 - a.0) * 0.12, a.1);
+    let leaking = [past(tl, tr), tr, br, past(bl, br)];
+    let region = given_region(leaking, PORTRAIT.0, PORTRAIT.1);
+    let [before, _] = check_edges(&frame, &region[0].1);
+    assert!(
+        before.neighbour_ink,
+        "the test region must hold facing text: {before:?}"
+    );
+    let config = ProcessConfig {
+        dewarp: false,
+        ..ProcessConfig::default()
+    };
+    let quad = process_still(&frame, &region, &config).expect("process")[0].quad;
+    let [after, _] = check_edges(&frame, &quad);
+    assert!(
+        !after.neighbour_ink && after.cut_lines == 0,
+        "{after:?} {quad:?}"
+    );
+    assert!(after.clearance.is_some_and(|c| c >= 0.015), "{after:?}");
 }
 
 #[test]

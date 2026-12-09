@@ -184,7 +184,7 @@ impl FrameAnalyzer {
             (qw.round() as usize).max(8),
             (qh.round() as usize).max(8),
         );
-        let stats = analyze_region(&rect);
+        let stats = analyze_region(&rect, true);
         let quad = normalize(corners, small);
         let mut metrics = stats.metrics;
         let to_frame = frame.width as f32 / small.width.max(1) as f32;

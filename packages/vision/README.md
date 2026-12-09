@@ -24,16 +24,24 @@ Live page detection, quality scoring and page image cleanup for bocr.
   The largest component is kept, together with a second page-sized component when it sits beside
   it (a gutter can split the paper mask). Corners come from the diagonal extremes of the
   boundary, refined by fitting a total-least-squares line to each side.
-* **Sides never cut letters** (`edges.rs`): every region of `detect_pages` / the analyzer, and
-  every region given to `process_still` (re-checked on the still, as the camera moves between
-  preview and still), is examined in a band across its left and right side (30% of the width
-  each way, 4 horizontal bands). Printed text components (on paper, away from the top and bottom
-  5%) straddling the side are cut letters. Per band the side moves into the gutter gap just
-  behind a few letters (it cut the neighbour's line ends), else outwards over the cut text into
-  the middle of the next gap (or just past the text when only paper or background follows),
-  else inwards into a gutter-wide gap. A side moves when two bands agree, or one band with at
-  least 3 cut lines needs an outward move; a cut only in the lower (upper) half pivots the side
-  on its top (bottom). `cut_text_lines(image, quad)` counts the cut lines of a region side.
+* **Region sides** (`edges.rs`): every region of `detect_pages` / the analyzer, and every
+  region given to `process_still` (re-checked on the still: the camera moves between preview and
+  still), is examined in a band across its left and right side (30% of the width each way, 4
+  horizontal bands, text = printed components on paper, columns outside the image ignored).
+  Per band:
+  * facing text leaking in (a block of print right at the side, then a gutter gap of >= 1.2% of
+    the width, then the main text): the side moves inwards into the middle of that gap;
+  * cut letters, or text closer than `EDGE_MARGIN` (2% of the width, ~1.5 x-heights; OCR counts
+    lines touching the image border as cut): the side moves outwards to keep that margin of
+    paper, but at most to the middle of the gap before facing text (a block >= 2% wide; crease
+    and shadow lines are narrower).
+  A straight side meets all bands (never cutting or crowding text wins over a scrap of the
+  facing page), held flat beyond the bands that asked; a need in only the lower or upper half
+  pivots the side on the other end. `check_edges(image, quad)` reports per side the cut lines,
+  the paper margin left and whether facing text is inside; `cut_text_lines` the cut lines.
+* **Gutter ranking**: a gap next to real facing text (>= 3% of the main text mass) is a gutter
+  when it is wide (>= 3%), the lines don't continue across it, or the spine is shaded at least
+  4.5 levels; it always outranks a shading valley on the other side (hand shadow, curl).
 * **Text-block fallback**: used when there is no page-sized bright region, or when the paper fills
   the whole frame. The region is the padded 2nd–98th percentile bounding box of text-like
   components. Without text, the frame inset by 2% is used.

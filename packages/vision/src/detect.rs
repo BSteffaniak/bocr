@@ -13,7 +13,7 @@
 use bocr_vision_models::{GrayImage, PageSide, Point, Quad};
 
 use crate::analyzer::AnalyzerConfig;
-use crate::edges::{Side, cut_lines, uncut};
+use crate::edges::{Side, SideCheck, check_side, uncut};
 use crate::gutter::{MainSide, Split, find_split};
 use crate::imaging::{
     Component, Homography, Labels, dilate, downscale, erode, histogram, label_components, otsu,
@@ -546,10 +546,20 @@ fn find_gutter(rect: &GrayImage, config: &AnalyzerConfig) -> Option<(f32, f32)> 
 /// a side mean the region clips the start or end of those lines.
 #[must_use]
 pub fn cut_text_lines(image: &GrayImage, quad: &Quad) -> (usize, usize) {
+    let [left, right] = check_edges(image, quad);
+    (left.cut_lines, right.cut_lines)
+}
+
+/// How the left and the right side of `quad` (normalized to `image`) meet the text.
+///
+/// Measured at analysis resolution: cut letters, the paper margin left beyond the text, and
+/// whether the facing page's text sits inside the region before the gutter.
+#[must_use]
+pub fn check_edges(image: &GrayImage, quad: &Quad) -> [SideCheck; 2] {
     let small = downscale(image, AnalyzerConfig::default().analysis_width);
     let corners = to_pixels(quad, &small);
-    (
-        cut_lines(&small, &corners, Side::Left),
-        cut_lines(&small, &corners, Side::Right),
-    )
+    [
+        check_side(&small, &corners, Side::Left),
+        check_side(&small, &corners, Side::Right),
+    ]
 }

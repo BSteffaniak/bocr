@@ -17,7 +17,7 @@ use crate::clip::text_clipped;
 use crate::detect::{detect_pages, normalize, to_pixels};
 use crate::edges::uncut;
 use crate::imaging::{downscale, quad_size, warp_quad};
-use crate::metrics::region_metrics;
+use crate::metrics::analyze_region;
 use crate::occlusion::{OCCLUSION_WIDTH, find_occluders};
 
 /// Options for [`process_still`].
@@ -274,12 +274,13 @@ fn occluded_rects(gray: &GrayImage) -> (Vec<PixelRect>, f32) {
 
 /// Region metrics on a copy at most `max_height` tall; text height scaled back to `gray` px.
 fn page_metrics(gray: &GrayImage, max_height: u32) -> FrameMetrics {
+    // Occlusion is measured by the caller (on its own copy, with the boxes).
     if max_height == 0 || gray.height <= max_height {
-        return region_metrics(gray);
+        return analyze_region(gray, false).metrics;
     }
     let width = (u64::from(gray.width) * u64::from(max_height) / u64::from(gray.height)) as u32;
     let small = downscale(gray, width.max(1));
-    let mut metrics = region_metrics(&small);
+    let mut metrics = analyze_region(&small, false).metrics;
     metrics.text_height_px *= gray.height as f32 / small.height.max(1) as f32;
     metrics
 }

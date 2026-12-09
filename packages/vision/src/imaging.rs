@@ -2,11 +2,12 @@
 //! morphology, connected components, Otsu thresholding and perspective warping.
 
 // Pixel math: coordinates are bounded by image dimensions (far below 2^24) and pixel values by
-// 255, so the int/float conversions here cannot lose meaningful precision, and checked
-// conversions in the per-pixel loops would cost frame time. `mul_add` compiles to a slow libm
+// 255, so the int/float and usize/i64 conversions here cannot lose meaningful precision or
+// wrap, and checked conversions in the per-pixel loops would cost frame time. `mul_add` compiles to a slow libm
 // call on targets built without FMA, so plain arithmetic is used deliberately.
 #![allow(
     clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::suboptimal_flops
@@ -428,7 +429,16 @@ pub fn warp_quad(
     }
     let coef = map.m;
     let (max_x, max_y) = ((sw - 1) as f64, (sh - 1) as f64);
-    let du = 1.0 / out_w as f64;
+    // Source position of output pixel (column i, row centre v), clamped, in 1/256 px.
+    let position = |i: usize, bx: f64, by: f64, bz: f64| {
+        let u = (i as f64 + 0.5) / out_w as f64;
+        let z = coef[6] * u + bz;
+        let x = ((coef[0] * u + bx) / z - 0.5).clamp(0.0, max_x);
+        let y = ((coef[3] * u + by) / z - 0.5).clamp(0.0, max_y);
+        ((x * 256.0) as i64, (y * 256.0) as i64)
+    };
+    // The projective map is evaluated exactly every WARP_KNOT pixels and interpolated linearly
+    // in between (error far below a pixel; the division per pixel dominated the time).
     let mut out = Vec::with_capacity(out_w * out_h);
     for j in 0..out_h {
         let row_v = (j as f64 + 0.5) / out_h as f64;
@@ -437,28 +447,40 @@ pub fn warp_quad(
             coef[4] * row_v + coef[5],
             coef[7] * row_v + 1.0,
         );
-        let mut col_u = 0.5 * du;
-        for _ in 0..out_w {
-            let z = coef[6] * col_u + bz;
-            let x = ((coef[0] * col_u + bx) / z - 0.5).clamp(0.0, max_x);
-            let y = ((coef[3] * col_u + by) / z - 0.5).clamp(0.0, max_y);
-            out.push(bilinear(&src.data, sw, sh, x, y));
-            col_u += du;
+        let mut start = 0;
+        let mut from = position(0, bx, by, bz);
+        while start < out_w {
+            let end = (start + WARP_KNOT).min(out_w - 1);
+            let to = position(end, bx, by, bz);
+            let span = (end - start).max(1) as i64;
+            let count = if end == out_w - 1 {
+                end - start + 1
+            } else {
+                end - start
+            };
+            for k in 0..count as i64 {
+                let x = from.0 + (to.0 - from.0) * k / span;
+                let y = from.1 + (to.1 - from.1) * k / span;
+                out.push(bilinear_fixed(&src.data, sw, sh, x, y));
+            }
+            start += count;
+            from = to;
         }
     }
     GrayImage::new(out_w as u32, out_h as u32, out)
 }
 
-// Short coordinate names mirror the bilinear interpolation formula.
-#[allow(clippy::many_single_char_names)]
-fn bilinear(data: &[u8], w: usize, h: usize, x: f64, y: f64) -> u8 {
-    let (x0, y0) = (x as usize, y as usize);
-    let fx = ((x - x0 as f64) * 256.0) as u32;
-    let fy = ((y - y0 as f64) * 256.0) as u32;
+/// Output pixels between exact evaluations of the projective map in [`warp_quad`].
+const WARP_KNOT: usize = 16;
+
+/// Bilinear sample at `(x, y)` given in 1/256 pixel (non-negative, inside the image).
+fn bilinear_fixed(data: &[u8], w: usize, h: usize, x: i64, y: i64) -> u8 {
+    let (x0, y0) = ((x >> 8) as usize, (y >> 8) as usize);
+    let (fx, fy) = ((x & 255) as u32, (y & 255) as u32);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-    let p = |xx: usize, yy: usize| u32::from(data[yy * w + xx]);
-    let top = p(x0, y0) * (256 - fx) + p(x1, y0) * fx;
-    let bottom = p(x0, y1) * (256 - fx) + p(x1, y1) * fx;
+    let (r0, r1) = (y0 * w, y1 * w);
+    let top = u32::from(data[r0 + x0]) * (256 - fx) + u32::from(data[r0 + x1]) * fx;
+    let bottom = u32::from(data[r1 + x0]) * (256 - fx) + u32::from(data[r1 + x1]) * fx;
     ((top * (256 - fy) + bottom * fy + 32768) >> 16) as u8
 }
 
