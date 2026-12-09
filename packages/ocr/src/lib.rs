@@ -43,8 +43,8 @@ pub use layout::{
 };
 pub use number::{MAX_ARABIC, MAX_ROMAN, parse_page_number};
 pub use occlusion::{
-    ADJACENT_HEIGHTS, MIN_COVERED, OCCLUDER_PAD_HEIGHTS, SOUND_CONFIDENCE, TRUSTED_COVER,
-    apply_occlusion, mark_edge_cuts, trusted_occluders,
+    ADJACENT_HEIGHTS, MARGIN_DEBRIS_HEIGHTS, MIN_COVERED, OCCLUDER_PAD_HEIGHTS, SOUND_CONFIDENCE,
+    TRUSTED_COVER, apply_occlusion, mark_edge_cuts, trim_margin_debris, trusted_occluders,
 };
 pub use pool::{
     JUNK_CONFIDENCE, OcrPool, PRE_STRAIGHTEN_PITCHES, PageLayout, QUICK_STRIP, ReadOptions,

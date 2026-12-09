@@ -34,6 +34,9 @@ const JUNK_CONFIDENCE: f32 = 30.0;
 const INSET_HEIGHTS: f32 = 2.5;
 /// Lines (above and below) used to find a line's column edges.
 const COLUMN_WINDOW: usize = 8;
+/// A word at a line's end whose centre lies this many word heights outside the text
+/// column (see [`trim_margin_debris`]) is in the margin.
+pub const MARGIN_DEBRIS_HEIGHTS: f32 = 0.25;
 
 fn median(values: &mut [f32]) -> Option<f32> {
     if values.is_empty() {
@@ -162,6 +165,116 @@ fn column_edges(lines: &[OcrLine]) -> Vec<(i32, i32)> {
             )
         })
         .collect()
+}
+
+/// Left and right edge of the text column around each line, from where the sound words
+/// (see [`is_sound`]) of the [`COLUMN_WINDOW`] lines above and below start and end (20th /
+/// 80th percentile), and whether those lines end together (justified: their 20th and
+/// 80th percentile ends within `justified` pixels); `None` when no nearby line has a sound
+/// word.
+fn sound_column_edges(lines: &[OcrLine], justified: f32) -> Vec<Option<(i32, i32, bool)>> {
+    let spans: Vec<Option<(i32, i32)>> = lines
+        .iter()
+        .map(|line| {
+            let first = line.words.iter().find(|word| is_sound(word))?;
+            let last = line.words.iter().rev().find(|word| is_sound(word))?;
+            Some((first.bbox.left, last.bbox.right))
+        })
+        .collect();
+    (0..lines.len())
+        .map(|index| {
+            let window =
+                index.saturating_sub(COLUMN_WINDOW)..(index + COLUMN_WINDOW + 1).min(lines.len());
+            let (mut lefts, mut rights): (Vec<i32>, Vec<i32>) =
+                spans[window].iter().flatten().copied().unzip();
+            if lefts.is_empty() {
+                return None;
+            }
+            lefts.sort_unstable();
+            rights.sort_unstable();
+            let right = rights[rights.len() - 1 - rights.len() / 5];
+            Some((
+                lefts[lefts.len() / 5],
+                right,
+                (right - rights[rights.len() / 5]) as f32 <= justified,
+            ))
+        })
+        .collect()
+}
+
+/// Whether a word is a lone dash (a hyphen or dash that may hang past the column edge).
+fn is_dash(word: &OcrWord) -> bool {
+    !word.text.is_empty()
+        && word
+            .text
+            .chars()
+            .all(|c| matches!(c, '-' | '\u{2010}'..='\u{2015}'))
+}
+
+/// Drops margin debris (the facing page's edge, the book's edge, specks).
+///
+/// Debris is the words at the start (end) of a line whose centre lies more than
+/// [`MARGIN_DEBRIS_HEIGHTS`] word heights left (right) of the text column the nearby
+/// lines' sound words span and that are not sound dictionary words or numbers: read as
+/// "nL", "\\", "=“". A line lying wholly beside the column ("SSS") is dropped. The right
+/// edge only counts where the nearby lines end together (justified text; with a ragged
+/// right a long line is not debris). Lines left with no words are removed. Words inside
+/// the column are never touched.
+pub fn trim_margin_debris(ocr: &mut PageOcr) {
+    let height = word_height(ocr);
+    let margin = height * MARGIN_DEBRIS_HEIGHTS;
+    let edges = sound_column_edges(&ocr.lines, height);
+    let centre = |word: &OcrWord| (word.bbox.left + word.bbox.right) as f32 / 2.0;
+    let debris = |word: &OcrWord| {
+        let kept = is_dash(word)
+            || (is_sound(word)
+                && (bocr_lexicon::is_word(&word.text)
+                    || word.text.chars().any(|c| c.is_ascii_digit())));
+        !kept
+    };
+    for (line, edges) in ocr.lines.iter_mut().zip(edges) {
+        let Some((left, right, justified)) = edges else {
+            continue;
+        };
+        // A whole line beside the column is not this page's text.
+        let beside = (line.bbox.right as f32) < left as f32 - margin
+            || (justified && line.bbox.left as f32 > right as f32 + margin);
+        if beside {
+            line.words.clear();
+            continue;
+        }
+        let before = line.words.len();
+        let leading = line
+            .words
+            .iter()
+            .take_while(|word| centre(word) < left as f32 - margin && debris(word))
+            .count();
+        line.words.drain(..leading);
+        let trailing = line
+            .words
+            .iter()
+            .rev()
+            .take_while(|word| justified && centre(word) > right as f32 + margin && debris(word))
+            .count();
+        line.words.truncate(line.words.len() - trailing);
+        if line.words.len() != before && !line.words.is_empty() {
+            line.bbox = line
+                .words
+                .iter()
+                .skip(1)
+                .fold(line.words[0].bbox, |bbox, word| bbox.union(&word.bbox));
+            line.confidence = line.words.iter().map(|word| word.confidence).sum::<f32>()
+                / line.words.len() as f32;
+        }
+    }
+    let before = ocr.lines.len();
+    ocr.lines.retain(|line| !line.words.is_empty());
+    if ocr.lines.len() != before {
+        log::debug!(
+            "ocr.margin_debris lines_removed={}",
+            before - ocr.lines.len()
+        );
+    }
 }
 
 /// The occluders of `occluded` that really hide text.
@@ -639,5 +752,79 @@ mod tests {
         }
         mark_edge_cuts(&mut ocr, &image);
         assert!(ocr.lines.iter().all(|line| !line.cut_start));
+    }
+
+    #[test]
+    fn margin_debris_is_trimmed_and_text_kept() {
+        // Justified lines.
+        let texts = [
+            "the", "morning", "came", "slowly", "over", "the", "water", "and",
+        ];
+        let mut lines: Vec<OcrLine> = (0..12)
+            .map(|index| text_line(&texts, LEFT, BODY_TOP + PITCH * index, 92.0))
+            .collect();
+        // Debris left of the column glued to line 2, right of it on line 5, a junk line in
+        // the left margin, and a low-confidence real word inside the column on line 8.
+        lines[2]
+            .words
+            .insert(0, word("nL", 40, BODY_TOP + 2 * PITCH, 170, 3.0));
+        let top5 = BODY_TOP + 5 * PITCH;
+        let end = lines[5].bbox.right;
+        lines[5]
+            .words
+            .push(word("sak", end + 60, top5, end + 160, 0.0));
+        lines[5] = line(lines[5].words.clone());
+        // A line of its own right of the column.
+        lines.insert(6, text_line(&["SSS"], end + 60, top5 + 30, 78.0));
+        lines[2] = line(lines[2].words.clone());
+        lines.insert(
+            11,
+            text_line(&["Sena"], 30, BODY_TOP + 10 * PITCH - 30, 21.0),
+        );
+        lines[9].words[0].confidence = 20.0;
+        let mut ocr = page(lines);
+        trim_margin_debris(&mut ocr);
+        assert_eq!(ocr.lines.len(), 12, "the junk lines are gone");
+        assert_eq!(ocr.lines[2].words.len(), 8);
+        assert_eq!(ocr.lines[2].bbox.left, LEFT);
+        assert_eq!(ocr.lines[5].words.len(), 8);
+        assert_eq!(ocr.lines[8].words.len(), 8, "words inside the column stay");
+    }
+
+    #[test]
+    fn a_long_line_in_ragged_text_is_not_debris() {
+        // The fixture body is ragged right; a line running well past the others ends in a
+        // word that is not in the dictionary.
+        let mut lines = body(10, BODY_TOP, 92.0);
+        let top = BODY_TOP + 4 * PITCH;
+        let end = lines.iter().map(|line| line.bbox.right).max().unwrap();
+        lines[4]
+            .words
+            .push(word("Nazianzus", end + 30, top, end + 230, 45.0));
+        lines[4] = line(lines[4].words.clone());
+        let before = lines[4].words.len();
+        let mut ocr = page(lines);
+        trim_margin_debris(&mut ocr);
+        assert_eq!(ocr.lines[4].words.len(), before);
+    }
+
+    #[test]
+    fn hanging_dashes_and_sound_words_stay() {
+        let mut lines = body(8, BODY_TOP, 92.0);
+        let top = BODY_TOP + 3 * PITCH;
+        let end = lines[3].words.last().unwrap().bbox.right;
+        lines[3]
+            .words
+            .push(word("\u{2014}", end + 40, top, end + 80, 20.0));
+        lines[3] = line(lines[3].words.clone());
+        lines[4].words.insert(
+            0,
+            word("I", LEFT - 60, BODY_TOP + 4 * PITCH, LEFT - 45, 95.0),
+        );
+        lines[4] = line(lines[4].words.clone());
+        let mut ocr = page(lines);
+        trim_margin_debris(&mut ocr);
+        assert_eq!(ocr.lines[3].words.len(), 12);
+        assert_eq!(ocr.lines[4].words.len(), 12);
     }
 }

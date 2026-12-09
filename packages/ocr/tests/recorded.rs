@@ -313,7 +313,8 @@ fn timing_variant(name: &str) -> Option<(&'static str, ReadOptions)> {
     let base = ReadOptions::default();
     let no_invert = || vec![("tessedit_do_invert".to_string(), "0".to_string())];
     Some(match name {
-        "base" => ("eng", base),
+        // What the app ships and reads with.
+        "base" => ("eng_fast", base),
         "xh20" => (
             "eng",
             ReadOptions {
@@ -426,6 +427,15 @@ fn recorded_timing() {
             println!("unknown variant {name}");
             continue;
         };
+        if let Some(dir) = &tessdata
+            && !dir.join(format!("{language}.traineddata")).exists()
+        {
+            println!(
+                "{name}: no {language}.traineddata in {}, skipped",
+                dir.display()
+            );
+            continue;
+        }
         let pool = OcrPool::new(OcrConfig {
             tessdata_dir: tessdata.clone(),
             fast_language: if tessdata.is_some() {

@@ -461,6 +461,7 @@ impl OcrPool {
     ) -> Result<(PageReading, ReadTimings), OcrError> {
         let (mut ocr, mut timings) = self.full_ocr_timed(page, ppi, options)?;
         let started = Instant::now();
+        crate::occlusion::trim_margin_debris(&mut ocr);
         crate::occlusion::mark_edge_cuts(&mut ocr, page);
         let occluded: Vec<BBox> = options
             .occluded
