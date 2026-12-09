@@ -169,6 +169,13 @@ pub struct Fingerprint {
     /// by a hand or the frame edge), so its words say little about what the
     /// line holds.
     pub cut: Vec<bool>,
+    /// Per body line: whether it was read unreliably — cut, or with line
+    /// confidence below [`NOISY_LINE_CONFIDENCE`] (a hand's shadow, a curl,
+    /// blur) — so that a misread third of its words is expected.
+    pub noisy: Vec<bool>,
+    /// Per entry of `words`: whether the word was read with confidence below
+    /// [`UNSURE_WORD_CONFIDENCE`] (likely misread).
+    pub unsure: Vec<bool>,
     /// Position indexes for [`Fingerprint::ordered_overlap`], built on first
     /// use (most pairs are decided without them).
     order: OnceLock<OrderIndex>,
@@ -227,6 +234,7 @@ impl Fingerprint {
         let mut words: Vec<u64> = Vec::with_capacity(count);
         let mut fuzzy: Vec<u64> = Vec::with_capacity(count);
         let mut word_hashes: Vec<u64> = Vec::with_capacity(count);
+        let mut unsure: Vec<bool> = Vec::with_capacity(count);
         let mut line_starts: Vec<u32> = Vec::with_capacity(observation.body.len() + 1);
         line_starts.push(0);
         for line in &observation.body {
@@ -238,6 +246,7 @@ impl Fingerprint {
                     if let Some((hash, key)) = keys {
                         words.push(hash);
                         fuzzy.push(key);
+                        unsure.push(word.confidence < UNSURE_WORD_CONFIDENCE);
                     }
                     word_hashes.push(keys.map_or(0, |(hash, _)| hash));
                     continue;
@@ -247,6 +256,7 @@ impl Fingerprint {
                     if let Some((hash, key)) = token_keys(token) {
                         words.push(hash);
                         fuzzy.push(key);
+                        unsure.push(word.confidence < UNSURE_WORD_CONFIDENCE);
                     }
                     tokens += 1;
                 }
@@ -281,6 +291,13 @@ impl Fingerprint {
                 .iter()
                 .map(|line| line.cut_start || line.cut_end)
                 .collect(),
+            noisy: observation
+                .body
+                .iter()
+                .map(|line| {
+                    line.cut_start || line.cut_end || line.confidence < NOISY_LINE_CONFIDENCE
+                })
+                .collect(),
             id: observation.id,
             seq: observation.seq,
             still_id: observation.still_id,
@@ -298,6 +315,7 @@ impl Fingerprint {
             fuzzy,
             line_starts,
             word_hashes,
+            unsure,
             order: OnceLock::new(),
         }
     }
@@ -612,25 +630,50 @@ fn extend(
 
 /// Word hashes of body line `line`.
 fn line_words(fp: &Fingerprint, line: u32) -> &[u64] {
+    line_unsure(fp, line).0
+}
+
+/// Word hashes of body line `line` and whether each was read unsure.
+fn line_unsure(fp: &Fingerprint, line: u32) -> (&[u64], &[bool]) {
     let line = usize::try_from(line).unwrap_or(usize::MAX);
     let start = usize::try_from(fp.line_starts[line]).unwrap_or(usize::MAX);
     let end = usize::try_from(fp.line_starts[line + 1]).unwrap_or(usize::MAX);
-    &fp.words[start..end]
+    (
+        &fp.words[start..end],
+        fp.unsure.get(start..end).unwrap_or(&[]),
+    )
 }
 
 /// Whether line `a` read from word `p` on equals line `b` read from word `s`
 /// on until either line ends, with at most one mismatch (OCR error or a word
 /// cut at a crop edge) over at least two matching words, or, when `noisy`
-/// (either line is cut by a hand or the frame: read badly beside it), from
-/// [`NOISY_TAIL_MATCHES`] matching words on, at least two thirds of the
-/// words matching. Returns the matching words.
-fn same_tail(a: &[u64], p: usize, b: &[u64], s: usize, noisy: bool) -> Option<u32> {
+/// (either line was read unreliably, see [`Fingerprint::noisy`]), from
+/// [`NOISY_TAIL_MATCHES`] matching words on, at least half the words
+/// matching where every mismatch but one has an unsure word on either side
+/// (a misread, not a different word). The lines come with their words'
+/// unsure flags. Returns the matching words.
+fn same_tail(
+    (a, unsure_a): (&[u64], &[bool]),
+    p: usize,
+    (b, unsure_b): (&[u64], &[bool]),
+    s: usize,
+    noisy: bool,
+) -> Option<u32> {
     let length = (a.len() - p).min(b.len() - s);
     let matches = (0..length).filter(|&t| a[p + t] == b[s + t]).count();
-    let same = matches >= 2
-        && (matches + 1 >= length
-            || (noisy && matches >= NOISY_TAIL_MATCHES && 3 * matches >= 2 * length))
-        && (length > 2 || matches == length);
+    let misread = |t: usize| {
+        unsure_a.get(p + t).copied().unwrap_or(false)
+            || unsure_b.get(s + t).copied().unwrap_or(false)
+    };
+    let tolerated = noisy
+        && matches >= NOISY_TAIL_MATCHES
+        && 2 * matches >= length
+        && (0..length)
+            .filter(|&t| a[p + t] != b[s + t] && !misread(t))
+            .count()
+            <= 1;
+    let same =
+        matches >= 2 && (matches + 1 >= length || tolerated) && (length > 2 || matches == length);
     same.then(|| u32::try_from(matches).unwrap_or(u32::MAX))
 }
 
@@ -660,19 +703,20 @@ fn same_lines(a: &Fingerprint, b: &Fingerprint) -> Vec<(u32, u32, u32, u8)> {
                     .take_while(|g| g.0 == hash)
                     .take(RUN_MAX_REPEATS)
                 {
-                    let other = line_words(into, other_line);
-                    let is_cut = |fp: &Fingerprint, line: u32| {
+                    let other = line_unsure(into, other_line);
+                    let own = line_unsure(from, line);
+                    let is_noisy = |fp: &Fingerprint, line: u32| {
                         usize::try_from(line)
                             .ok()
-                            .and_then(|line| fp.cut.get(line))
+                            .and_then(|line| fp.noisy.get(line))
                             .copied()
                             .unwrap_or(false)
                     };
-                    let noisy = is_cut(from, line) || is_cut(into, other_line);
+                    let noisy = is_noisy(from, line) || is_noisy(into, other_line);
                     if let Some(matches) = same_tail(
                         other,
                         usize::try_from(p).unwrap_or(usize::MAX),
-                        words,
+                        own,
                         s,
                         noisy,
                     ) {
@@ -701,6 +745,14 @@ fn same_lines(a: &Fingerprint, b: &Fingerprint) -> Vec<(u32, u32, u32, u8)> {
 /// Matching words of a partial same-line pair that continues two shots'
 /// shared text past their best chain (see [`Overlap`]'s divergence veto).
 const RUN_PAIRED_WORDS: u32 = 3;
+
+/// Word confidence (0-100) below which a word counts as unsure (see
+/// [`Fingerprint::unsure`]).
+pub const UNSURE_WORD_CONFIDENCE: f32 = 60.0;
+
+/// Line confidence (0-100) below which a line counts as read unreliably
+/// (see [`Fingerprint::noisy`]).
+pub const NOISY_LINE_CONFIDENCE: f32 = 75.0;
 
 /// Matching words from which [`same_tail`] tolerates a third of the words
 /// misread.

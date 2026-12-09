@@ -29,10 +29,12 @@ fn session_dir(dir: &Path) -> &'static str {
 /// Observation of shot `trigger` the way the app builds it
 /// (`bocr_mobile_core::overview::to_observation`).
 fn observation(dir: &Path, trigger: u32) -> Option<Observation> {
-    let path = dir.join(format!(
-        "{}/reading-{trigger}-single.json",
-        session_dir(dir)
-    ));
+    observation_in(dir, session_dir(dir), trigger)
+}
+
+/// [`observation`] from the readings in `dir`/`sessions`.
+fn observation_in(dir: &Path, sessions: &str, trigger: u32) -> Option<Observation> {
+    let path = dir.join(format!("{sessions}/reading-{trigger}-single.json"));
     let text = std::fs::read_to_string(path).ok()?;
     let mut recorded: serde_json::Value = serde_json::from_str(&text).expect("reading json");
     let id = recorded["observation_id"].as_i64().expect("observation id");
@@ -65,10 +67,15 @@ fn observation(dir: &Path, trigger: u32) -> Option<Observation> {
 /// reading has none; in the replay that pass misread shot 11 (page 6) as
 /// "4", which is set here (the readings do not store it).
 fn session(dir: &Path) -> Vec<Observation> {
+    session_in(dir, session_dir(dir))
+}
+
+/// [`session`] from the readings in `dir`/`sessions`.
+fn session_in(dir: &Path, sessions: &str) -> Vec<Observation> {
     let mut shots: Vec<Observation> = (1..=40)
-        .filter_map(|trigger| observation(dir, trigger))
+        .filter_map(|trigger| observation_in(dir, sessions, trigger))
         .collect();
-    if session_dir(dir) == "replayed/session-1"
+    if sessions.starts_with("replayed/")
         && let Some(shot) = shots.iter_mut().find(|o| o.id == 11)
         && shot.printed_number.is_none()
     {
@@ -299,4 +306,26 @@ fn page_6_hand_shots_fuse_line_for_line() {
     let fused_wer = wer(&truth, &page.text());
     println!("page 6 WER {fused_wer:.4}");
     assert!(fused_wer <= 0.03, "{fused_wer}");
+}
+
+/// Shot 10 of page 6 is heavily occluded and partly garbled, and reads
+/// differently whenever the hand mask changes: it joins page 6 under every
+/// replay kept (`replayed/session-1`, the current pipeline, and
+/// `replayed/session-1-prev`, an earlier one with other occluder boxes).
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn occluded_shot_joins_its_page_across_replays() {
+    let Some(dir) = book_dir() else { return };
+    for sessions in ["replayed/session-1", "replayed/session-1-prev"] {
+        if !dir.join(sessions).is_dir() {
+            continue;
+        }
+        let shots = session_in(&dir, sessions);
+        let book = solve(&shots, &[]);
+        let members = |shot: i64| book.page_of(shot).map(|page| page.members.clone());
+        assert_eq!(members(10), Some(vec![10, 11, 12, 13]), "{sessions}");
+        assert_eq!(members(16), Some(vec![16, 17]), "{sessions}");
+        assert_eq!(members(18), Some(vec![18, 19]), "{sessions}");
+        assert_eq!(members(1), Some(vec![1, 2, 3, 4, 5, 6, 7, 8]), "{sessions}");
+    }
 }

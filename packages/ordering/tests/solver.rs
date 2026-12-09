@@ -959,15 +959,31 @@ fn confident_different_labels_veto_merges() {
 /// threshold, with margin.
 #[test]
 fn repeated_phrases_are_no_ordered_overlap() {
+    assert_repeated_phrases_apart(90.0);
+}
+
+/// As above with every line read unreliably (low line confidence: a
+/// blurred or shaded shot, whose lines may match with half their words
+/// misread) but the differing words read confidently.
+#[test]
+fn repeated_phrases_read_unreliably_are_no_ordered_overlap() {
+    assert_repeated_phrases_apart(50.0);
+}
+
+fn assert_repeated_phrases_apart(confidence: f32) {
     let prints: Vec<Fingerprint> = (1..=60_u32)
         .map(|n| {
-            Fingerprint::new(&manual(
+            let mut observation = manual(
                 i64::from(n),
                 SpreadSide::Single,
                 i64::from(n),
                 None,
                 &phrase_page(n),
-            ))
+            );
+            for line in &mut observation.body {
+                line.confidence = confidence;
+            }
+            Fingerprint::new(&observation)
         })
         .collect();
     let mut max = (0, 0, 0);
