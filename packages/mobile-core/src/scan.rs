@@ -2,6 +2,7 @@
 //! persistence and UI events.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -11,13 +12,13 @@ use bocr_capture::{
 };
 use bocr_library_models::{BookId, NewObservation, ScanSession as SessionRecord};
 use bocr_ocr::OcrPool;
-use bocr_ocr_models::{PageLabel, PageReading, QualityGrade, QuickReading};
+use bocr_ocr_models::{PageLabel, PageReading, QuickReading};
 use bocr_ordering_models::ObservationId;
 use bocr_vision::{AnalyzerConfig, FrameAnalyzer, ProcessConfig};
 use bocr_vision_models::{FrameMetrics, GrayImage, PageSide, ProcessedPage, Quad, Rotation};
 
 use crate::app::{Shared, now_ms};
-use crate::diagnostics::Recorder;
+use crate::diagnostics::{PageRecord, Recorder};
 use crate::error::{CoreError, Result};
 use crate::events::{EventQueue, ScanEvent};
 use crate::overview::{self, Coverage};
@@ -92,9 +93,47 @@ struct SessionState {
     requests: Mutex<BTreeMap<u64, Vec<(PageSide, Quad)>>>,
     /// Diagnostics, when enabled.
     recorder: Option<Recorder>,
+    /// Observations stored by this session: (id, trigger, side).
+    stored: Mutex<Vec<(ObservationId, u64, PageSide)>>,
 }
 
 impl SessionState {
+    /// Queues an event for the UI (and records it).
+    fn emit(&self, event: ScanEvent) {
+        if let Some(recorder) = &self.recorder {
+            recorder.event(&event);
+        }
+        self.events.push(event);
+    }
+
+    /// Writes the session's diagnostics outcome (after all OCR is done).
+    fn complete_diagnostics(&self) {
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        let stored = self
+            .stored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (pages, book_text) = match self.shared.derived(self.book_id) {
+            Ok(derived) => session_pages(&derived, &stored),
+            Err(error) => {
+                log::warn!("diagnostics.derive_failed {error}");
+                (Vec::new(), String::new())
+            }
+        };
+        let summary = serde_json::json!({
+            "session_id": self.session.id,
+            "book_id": self.book_id,
+            "finished_at_ms": now_ms(),
+            "observations": stored.len(),
+            "pages": pages.len(),
+            "pages_done": pages.iter().filter(|page| page.complete).count(),
+        });
+        recorder.complete(&pages, &book_text, &summary);
+    }
+
     fn still_id(&self, trigger_id: u64) -> i64 {
         // Unique within the book: sessions are few, triggers per session < 2^24.
         self.session.id * (1 << 24) + i64::try_from(trigger_id).unwrap_or(0)
@@ -114,7 +153,7 @@ impl SessionState {
         {
             *target = None;
             drop(target);
-            self.events.push(ScanEvent::TargetFound {
+            self.emit(ScanEvent::TargetFound {
                 label: found.to_string(),
             });
         }
@@ -154,7 +193,7 @@ impl PageSink for SessionState {
         let label = quick
             .and_then(|quick| quick.printed_number.as_ref())
             .map(|number| number.label);
-        self.events.push(ScanEvent::QuickRead {
+        self.emit(ScanEvent::QuickRead {
             trigger_id,
             side: page.side,
             label: label.map(|label| label.to_string()),
@@ -175,6 +214,13 @@ impl PageSink for SessionState {
                 quick: quick.cloned(),
             }))
             .map_err(|error| error.to_string())?;
+        self.stored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((stored.id, trigger_id, page.side));
+        if let Some(recorder) = &self.recorder {
+            recorder.page_images(trigger_id, page);
+        }
         Ok(stored.id)
     }
 
@@ -194,7 +240,7 @@ impl PageSink for SessionState {
             .shared
             .block_on(self.shared.library.set_reading(observation, &reading))
         {
-            self.events.push(ScanEvent::CaptureFailed {
+            self.emit(ScanEvent::CaptureFailed {
                 trigger_id,
                 message: error.to_string(),
             });
@@ -204,7 +250,7 @@ impl PageSink for SessionState {
         let derived = match self.shared.derived(self.book_id) {
             Ok(derived) => derived,
             Err(error) => {
-                self.events.push(ScanEvent::CaptureFailed {
+                self.emit(ScanEvent::CaptureFailed {
                     trigger_id,
                     message: error.to_string(),
                 });
@@ -219,10 +265,15 @@ impl PageSink for SessionState {
         let improved = duplicate && slot.is_some_and(|slot| slot.best == observation);
         // Judged on the page with all its shots so far: one partial shot is
         // fine when others cover the rest.
-        let page_grade = slot.map_or(grade, |slot| slot.grade);
-        let completeness = slot.and_then(|slot| overview::page_completeness(&derived, slot));
-        let complete = page_grade != QualityGrade::Poor
-            && completeness.is_none_or(|value| value >= overview::COMPLETE_PAGE);
+        // Lines still unreadable after fusing every shot of the page.
+        let unclear_lines = slot.map_or_else(
+            || bocr_ocr::check_text(&reading).suspect_lines,
+            |slot| slot.suspect_lines,
+        );
+        let (complete, completeness) = slot.map_or_else(
+            || (bocr_ocr::check_text(&reading).is_clean(), None),
+            |slot| overview::page_done(&derived, slot),
+        );
         self.controller
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -230,10 +281,9 @@ impl PageSink for SessionState {
                 trigger_id,
                 page.side,
                 label.map(|l| l.to_string()),
-                page_grade,
                 complete,
             );
-        self.events.push(ScanEvent::PageAccepted {
+        self.emit(ScanEvent::PageAccepted {
             observation_id: observation,
             label: label.map(|label| label.to_string()),
             grade,
@@ -241,9 +291,11 @@ impl PageSink for SessionState {
             duplicate,
             complete,
             completeness_percent: completeness.map(percent),
+            unclear_lines,
         });
-        if page_grade == QualityGrade::Poor && slot.is_some_and(|slot| slot.members.len() >= 3) {
-            self.events.push(ScanEvent::PageNeedsAttention {
+        // Still unreadable after several shots: tell the user what is wrong.
+        if !complete && unclear_lines > 1 && slot.is_some_and(|slot| slot.members.len() >= 3) {
+            self.emit(ScanEvent::PageNeedsAttention {
                 observation_id: observation,
                 label: label.map(|label| label.to_string()),
                 reasons: issues
@@ -262,7 +314,7 @@ impl PageSink for SessionState {
 
     fn failed(&self, trigger_id: u64, side: Option<PageSide>, message: String) {
         log::warn!("scan.failed trigger={trigger_id} side={side:?} {message}");
-        self.events.push(ScanEvent::CaptureFailed {
+        self.emit(ScanEvent::CaptureFailed {
             trigger_id,
             message,
         });
@@ -280,7 +332,9 @@ impl PageSink for SessionState {
 pub struct ScanSession {
     state: Arc<SessionState>,
     analyzer: Mutex<FrameAnalyzer>,
-    pipeline: Pipeline,
+    pipeline: Arc<Pipeline>,
+    /// Waits for queued OCR after `finish`, then completes the diagnostics.
+    finisher: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for ScanSession {
@@ -312,6 +366,7 @@ impl ScanSession {
             target: Mutex::new(None),
             requests: Mutex::new(BTreeMap::new()),
             recorder: shared_diagnostics,
+            stored: Mutex::new(Vec::new()),
         });
         let workers = ocr.workers();
         let pipeline = Pipeline::start(
@@ -324,12 +379,13 @@ impl ScanSession {
             },
         );
         if let Some(coverage) = state.coverage() {
-            state.events.push(ScanEvent::CoverageChanged(coverage));
+            state.emit(ScanEvent::CoverageChanged(coverage));
         }
         Ok(Self {
             state,
             analyzer: Mutex::new(FrameAnalyzer::new(AnalyzerConfig::default())),
-            pipeline,
+            pipeline: Arc::new(pipeline),
+            finisher: Mutex::new(None),
         })
     }
 
@@ -370,6 +426,9 @@ impl ScanSession {
             .on_frame(&analysis);
         if let Some(recorder) = &self.state.recorder {
             recorder.frame(&analysis, &decision);
+            if let Some(request) = &decision.capture {
+                recorder.request(request.trigger_id, &request.regions);
+            }
         }
         if let Some(request) = &decision.capture {
             self.state
@@ -448,13 +507,35 @@ impl ScanSession {
                     PipelineError::Busy => "still processing earlier pages — slow down a little",
                     PipelineError::Closed => "the scan session has ended",
                 };
-                self.state.events.push(ScanEvent::CaptureFailed {
+                self.state.emit(ScanEvent::CaptureFailed {
                     trigger_id,
                     message: message.to_string(),
                 });
                 Err(CoreError::Session(message.to_string()))
             }
         }
+    }
+
+    /// Submits a recorded still (upright JPEG, see [`crate::diagnostics`]) cut
+    /// into the recorded `regions` (empty: detect pages on the still), as
+    /// [`crate::replay::replay`] does.
+    ///
+    /// # Errors
+    ///
+    /// * the JPEG cannot be decoded, or the pipeline is busy or closed
+    pub fn submit_recorded(
+        &self,
+        trigger_id: u64,
+        jpeg: &[u8],
+        regions: Vec<(PageSide, Quad)>,
+    ) -> Result<()> {
+        let still = bocr_vision::decode_image(jpeg)?;
+        self.state
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(trigger_id, regions);
+        self.submit(trigger_id, &still, 0)
     }
 
     /// Captures on the next frame regardless of stability.
@@ -487,12 +568,26 @@ impl ScanSession {
         self.state.coverage().unwrap_or_default()
     }
 
-    /// Ends the session; queued OCR finishes in the background.
+    /// Ends the session; queued OCR finishes in the background, then the
+    /// diagnostics (when enabled) are completed.
     pub fn finish(&self) {
-        self.pipeline.close();
-        if let Some(recorder) = &self.state.recorder {
-            recorder.flush();
+        let mut finisher = self.finisher.lock().unwrap_or_else(PoisonError::into_inner);
+        if finisher.is_some() {
+            return;
         }
+        self.pipeline.close();
+        let (pipeline, waiting) = (self.pipeline.clone(), self.state.clone());
+        let spawned = std::thread::Builder::new()
+            .name("bocr-scan-finish".into())
+            .spawn(move || {
+                pipeline.close_and_wait();
+                waiting.complete_diagnostics();
+            });
+        match spawned {
+            Ok(handle) => *finisher = Some(handle),
+            Err(error) => log::warn!("scan.finish_thread_failed {error}"),
+        }
+        drop(finisher);
         let state = &self.state;
         if let Err(error) = state
             .shared
@@ -505,8 +600,73 @@ impl ScanSession {
     /// Ends the session and waits for queued OCR (tests, CLI).
     pub fn finish_and_wait(&self) {
         self.finish();
-        self.pipeline.close_and_wait();
+        let handle = self
+            .finisher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match handle {
+            Some(handle) => {
+                let _ = handle.join();
+            }
+            None => self.pipeline.close_and_wait(),
+        }
     }
+}
+
+/// Every page holding an observation of this session, as fused from all its
+/// shots, and the whole book's text (pages in order, labelled).
+fn session_pages(
+    derived: &overview::Derived,
+    stored: &[(ObservationId, u64, PageSide)],
+) -> (Vec<PageRecord>, String) {
+    let mut pages = Vec::new();
+    let mut book = String::new();
+    for slot in &derived.ordered.slots {
+        let bocr_ordering_models::Slot::Page(page) = slot else {
+            continue;
+        };
+        let label = overview::label_text(page.label);
+        let (text, _) = overview::page_text(derived, page);
+        let _ = write!(
+            book,
+            "===== p. {} =====\n{text}\n\n",
+            label.as_deref().unwrap_or("?")
+        );
+        if !page
+            .members
+            .iter()
+            .any(|id| stored.iter().any(|(own, _, _)| own == id))
+        {
+            continue;
+        }
+        let (complete, completeness) = overview::page_done(derived, page);
+        pages.push(PageRecord {
+            page_key: page.key,
+            label,
+            grade: format!("{:?}", page.grade),
+            completeness,
+            complete,
+            shots: page
+                .members
+                .iter()
+                .map(|id| {
+                    let own = stored.iter().find(|(own, _, _)| own == id);
+                    (
+                        *id,
+                        own.map(|(_, trigger, _)| *trigger),
+                        own.map_or_else(String::new, |(_, _, side)| format!("{side:?}")),
+                    )
+                })
+                .collect(),
+            lines: page
+                .lines
+                .iter()
+                .map(|line| (line.text.clone(), line.confidence, line.source))
+                .collect(),
+        });
+    }
+    (pages, book)
 }
 
 /// A 0-1 fraction as a whole percentage.

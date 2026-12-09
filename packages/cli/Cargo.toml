@@ -19,6 +19,7 @@ bocr_mobile_core     = { workspace = true }
 bocr_ordering_models = { workspace = true }
 bocr_text_models     = { workspace = true }
 clap                 = { workspace = true }
+serde_json           = { workspace = true }
 
 [features]
 default          = []

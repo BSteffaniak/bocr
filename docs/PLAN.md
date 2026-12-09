@@ -126,7 +126,7 @@ Principles:
    - *Re-shoot*: holding still over a view whose page is still partial or poor re-shoots it after 3 s, at most twice.
    - Content fingerprints are **not** used to skip pages. Dense text pages hash alike, so a fingerprint match could hide a new page.
 7. Emit `FrameFeedback { regions: [quad, state, hint, tip, label], steady }`. Region states are `Settling`, `Ready`, `Processing`, `Accepted` (page complete: move on), `Partial` (captured, show the rest) and `Rejected(hint)`. The scan screen turns this into one guidance line, and stills get an autofocus pass before capture.
-8. **Diagnostics** (on by default in debug builds, toggled in Settings): each session writes `frames.jsonl` (every frame's metrics and decision), every still, and every OCR result under `Android/data/<package>/files/diagnostics`. Settings → "Share" zips them together with the library database for tuning.
+8. **Diagnostics and the feedback loop** (on by default in debug builds, toggled in Settings): each session records every frame's metrics and decision, every still and the regions it was cut into, the rectified and OCR images, each shot's OCR result, what the user was told, and, once its OCR is done, the pages as stitched from all their shots. Debug builds paired by `scripts/android.sh share` send each finished session to a TLS receiver on the developer's machine (`target/feedback/inbox`); `bocr replay` re-runs a recorded session through the current code. See `apps/android/README.md`.
 
 ### 4.3 Per still capture (background worker pool)
 1. Crop each region and apply perspective rectification (homography from the quad).
@@ -358,7 +358,7 @@ Conventions carried over from bmux and bcode:
   - vision: `min_sharpness`, the glare and occlusion levels, the gutter detection, and `max_shift_px`.
   - ocr: the margin zones.
   - capture: `steady_shift_px`, `steady_change`, `moved_fraction`, `settle_ms` and `min_text_density`.
-- **bcode cmake reconfigure.** When the `bcode_tesseract_sys` build script re-runs over an existing build directory, cmake reports a changed compiler, wipes the Tesseract cache and then cannot find Leptonica. The workaround is to delete `out/static-*/tesseract/build`; the fix is to make reconfiguring idempotent in bcode.
+- **bcode cmake reconfigure.** When `bcode_tesseract_sys`'s build script re-runs over an existing build directory with a different compiler name (`cc` vs `gcc`, e.g. a build outside the dev shell), cmake wipes its cache. Tesseract then cannot find Leptonica, or Leptonica's install falls back to `/usr/local`. Workaround: delete `out/static-*/{leptonica,tesseract}/build`. Fix: make reconfiguring idempotent in bcode (pin the compiler, or a fresh build dir per compiler).
 - **Add line geometry to `FusedLine`.** Put a bbox and indent on it, so paragraph, chapter and scene-break detection can use layout rather than only text cues.
 - **Pass better hints to the ordering solver:**
   - top-k page-number alternatives from OCR, instead of guessing digit confusions;

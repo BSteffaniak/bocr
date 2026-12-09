@@ -305,6 +305,8 @@ fn partial_shots_are_stitched_into_whole_pages() {
     let dir = tempfile::tempdir().expect("tempdir");
     let app = open_app(dir.path());
     let book = app.create_book("Partial", None).expect("book");
+    let diagnostics = dir.path().join("diagnostics");
+    app.set_diagnostics_dir(Some(diagnostics.clone()));
     let pages: Vec<GrayImage> = (1..=4).map(render_page).collect();
     let photo = |n: u32| photograph(&[pages[(n - 1) as usize].clone()]);
 
@@ -343,6 +345,41 @@ fn partial_shots_are_stitched_into_whole_pages() {
         })
         .collect();
     eprintln!("sequence: {sequence:?}");
+
+    // The session's diagnostics are complete once its OCR is done.
+    let session_dir = std::fs::read_dir(&diagnostics)
+        .expect("diagnostics dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("session dir");
+    for name in [
+        "complete.json",
+        "pages.json",
+        "book.txt",
+        "events.jsonl",
+        "frames.jsonl",
+    ] {
+        assert!(session_dir.join(name).exists(), "missing {name}");
+    }
+    let files: Vec<String> = std::fs::read_dir(&session_dir)
+        .expect("session files")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    for prefix in ["still-", "page-", "ocr-", "reading-"] {
+        assert_eq!(
+            files.iter().filter(|name| name.starts_with(prefix)).count(),
+            photos.len(),
+            "{prefix} files: {files:?}"
+        );
+    }
+    let pages: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(session_dir.join("pages.json")).expect("pages.json"))
+            .expect("pages json");
+    assert_eq!(pages.as_array().map(Vec::len), Some(4), "{pages:#}");
+    let events = std::fs::read_to_string(session_dir.join("events.jsonl")).expect("events");
+    assert_eq!(events.matches("PageAccepted").count(), photos.len());
 
     let text = app.book_text(book.id).expect("text");
     let book_sentences: Vec<String> = text.sentences().map(|s| s.text.clone()).collect();

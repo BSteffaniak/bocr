@@ -22,6 +22,11 @@
 #                                                 optimized core), serve it on this
 #                                                 machine's LAN and print a QR code;
 #                                                 --release signs it with the keystore
+#   scripts/android.sh feedback [start | stop | status | inbox]
+#                                                 the LAN receiver for scan diagnostics
+#                                                 from the debug app (`share` starts it
+#                                                 and pairs the APK it serves); uploads
+#                                                 land in target/feedback/inbox
 #   scripts/android.sh phone pair IP:PORT CODE | phone connect IP:PORT | phone disconnect
 #                                                 your phone over wireless debugging;
 #                                                 then ANDROID_DEVICE=phone before any
@@ -418,7 +423,81 @@ logcat() {
 # --- installing on a phone ------------------------------------------------------
 
 SHARE_DIR="$STATE_DIR/share"
-SHARE_PORT="${ANDROID_SHARE_PORT:-8000}"
+# 8344 rather than 8000: other projects' share servers use 8000.
+SHARE_PORT="${ANDROID_SHARE_PORT:-8344}"
+
+# Scan diagnostics from the debug app: a TLS receiver on this machine. Its
+# certificate (pinned by the app) and token live outside the repository; `share`
+# bakes the address, token and pin into the debug APK, so the phone needs no setup.
+FEEDBACK_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/bocr/feedback"
+FEEDBACK_DIR="$ROOT_DIR/target/feedback"
+FEEDBACK_PORT="${BOCR_FEEDBACK_PORT:-3131}"
+
+feedback_config() {
+  if [[ ! -f "$FEEDBACK_CONFIG/cert.pem" || ! -f "$FEEDBACK_CONFIG/token" ]]; then
+    mkdir -p "$FEEDBACK_CONFIG"
+    chmod 700 "$FEEDBACK_CONFIG"
+    (umask 077
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -days 3650 -subj /CN=bocr-feedback \
+        -keyout "$FEEDBACK_CONFIG/key.pem" -out "$FEEDBACK_CONFIG/cert.pem" 2>/dev/null
+      head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n' >"$FEEDBACK_CONFIG/token")
+    echo "feedback: made a receiver key in $FEEDBACK_CONFIG" >&2
+  fi
+}
+
+feedback_pin() {
+  openssl x509 -in "$FEEDBACK_CONFIG/cert.pem" -outform der | sha256sum | cut -d' ' -f1
+}
+
+# Gradle properties that pair the debug app with this machine's receiver.
+feedback_gradle_args() {
+  feedback_config
+  printf '%s\n' "-Pbocr.feedback.url=https://$(lan_ip):$FEEDBACK_PORT" \
+    "-Pbocr.feedback.token=$(cat "$FEEDBACK_CONFIG/token")" \
+    "-Pbocr.feedback.pin=$(feedback_pin)"
+}
+
+feedback_running() {
+  [[ -f "$FEEDBACK_DIR/receiver.pid" ]] && kill -0 "$(cat "$FEEDBACK_DIR/receiver.pid")" 2>/dev/null
+}
+
+feedback() {
+  case "${1:-start}" in
+    start)
+      feedback_config
+      mkdir -p "$FEEDBACK_DIR/inbox"
+      if ! feedback_running; then
+        nohup python3 -I "$ROOT_DIR/scripts/feedback-receiver.py" --port "$FEEDBACK_PORT" \
+          --config "$FEEDBACK_CONFIG" --inbox "$FEEDBACK_DIR/inbox" \
+          >>"$FEEDBACK_DIR/receiver.log" 2>&1 &
+        echo $! >"$FEEDBACK_DIR/receiver.pid"
+        sleep 1
+        feedback_running || {
+          tail -3 "$FEEDBACK_DIR/receiver.log" >&2
+          die "the feedback receiver did not start (port $FEEDBACK_PORT; BOCR_FEEDBACK_PORT picks another the firewall allows)"
+        }
+      fi
+      echo "feedback receiver: https://$(lan_ip):$FEEDBACK_PORT -> $FEEDBACK_DIR/inbox"
+      ;;
+    stop)
+      feedback_running && kill "$(cat "$FEEDBACK_DIR/receiver.pid")" || true
+      rm -f "$FEEDBACK_DIR/receiver.pid"
+      echo "feedback receiver stopped"
+      ;;
+    status)
+      if feedback_running; then
+        echo "feedback receiver: running on port $FEEDBACK_PORT (pid $(cat "$FEEDBACK_DIR/receiver.pid"))"
+      else
+        echo "feedback receiver: stopped"
+      fi
+      [[ -f "$FEEDBACK_DIR/inbox/INDEX.txt" ]] && tail -5 "$FEEDBACK_DIR/inbox/INDEX.txt"
+      true
+      ;;
+    inbox) echo "$FEEDBACK_DIR/inbox" ;;
+    *) die "usage: $0 feedback [start | stop | status | inbox]" ;;
+  esac
+}
 
 # The release signing key: outside the repository, readable only by you.
 KEYSTORE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/bocr/android"
@@ -509,8 +588,12 @@ share() {
     built="$(release_apk --abi "$abi" "$SHARE_DIR/release" | tail -1)"
     cp "$built" "$SHARE_DIR/bocr.apk"
   else
+    # The debug app sends its scan diagnostics to this machine.
+    feedback start
+    local pairing=()
+    mapfile -t pairing < <(feedback_gradle_args)
     (cd "$APP_DIR" && ./gradlew --console=plain "-Pbocr.android.abis=$abi" \
-      -Pbocr.android.cargoRelease=true generateUniffiKotlinBindings :app:assembleDebug)
+      -Pbocr.android.cargoRelease=true "${pairing[@]}" generateUniffiKotlinBindings :app:assembleDebug)
     cp "$APP_DIR/app/build/outputs/apk/debug/app-debug.apk" "$SHARE_DIR/bocr.apk"
   fi
   if [[ ! -f "$SHARE_DIR/server.pid" ]] || ! kill -0 "$(cat "$SHARE_DIR/server.pid")" 2>/dev/null; then
@@ -584,5 +667,6 @@ case "${1:-}" in
   keystore) keystore ;;
   release-apk) shift; release_apk "$@" ;;
   phone) shift; phone "$@" ;;
+  feedback) shift; feedback "$@" ;;
   *) usage ;;
 esac

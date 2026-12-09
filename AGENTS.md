@@ -43,7 +43,10 @@ app (`apps/android`) over a Rust core exposed with UniFFI (`packages/mobile-ffi`
 * User overrides are hard constraints. Conflicts are reported, never silently resolved.
 * Acknowledged writes are durable; unknown or corrupt state is an error, never treated as empty.
 * Interactive paths (frame analysis) are bounded; background work has explicit backpressure.
-* The app is fully offline: no network access at runtime.
+* The app is fully offline: no network access at runtime. The one exception is debug builds
+  paired by `scripts/android.sh share`, which send scan diagnostics to the developer's machine
+  (`data/Feedback.kt`, `src/debug/AndroidManifest.xml`); release builds have no network
+  permission.
 
 ## Validation
 

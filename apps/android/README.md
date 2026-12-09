@@ -21,8 +21,29 @@ scripts/android.sh logcat                # app log + crash buffer
 scripts/android.sh unit-test             # JVM tests (src/test), no device
 scripts/android.sh test                  # instrumented tests (src/androidTest) on the emulator
 scripts/android.sh release-apk DIR       # signed arm64 release APK (key: `keystore` or BOCR_ANDROID_KEYSTORE*)
+scripts/android.sh share                 # paired debug APK for the phone (QR) + feedback receiver
+scripts/android.sh feedback status       # receiver state and the latest uploads
 scripts/android.sh stop
 ```
+
+## Feedback loop: real scans back to this machine
+
+`scripts/android.sh share` builds the debug app paired with a receiver it starts on this
+machine (`scripts/feedback-receiver.py`, port 3131, `scripts/android.sh feedback status`).
+After each scan session's OCR is done, the debug app sends that session over the LAN; if this
+machine isn't reachable it keeps it and retries on the next app start, the next scan, or
+Settings → Scan diagnostics → Send now. "Report a problem" on a page (and "Note" in Settings)
+sends a note with the page's text and shots.
+
+Each upload lands unpacked in `target/feedback/inbox/<time>-session-<id>/` with a
+`SUMMARY.txt`: every still, the regions it was cut into, the rectified and OCR images, each
+shot's OCR reading, every frame's measurements and on-screen state, what the user was told,
+and the pages as stitched from all their shots. `bocr replay <session dir>` re-runs those
+stills through the current code and compares the pages with the recording.
+
+Security: TLS to a self-signed certificate the app pins by SHA-256, plus a bearer token, both
+made once in `~/.config/bocr/feedback` and baked into the debug APK; the receiver confines
+every upload to its own folder. Release builds have no network permission and no pairing.
 
 ## Signed builds and releases
 

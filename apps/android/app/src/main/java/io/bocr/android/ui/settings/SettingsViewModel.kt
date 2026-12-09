@@ -36,6 +36,7 @@ data class SettingsState(
 class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     private val repository = (app as BocrApplication).repository
     private val diagnostics = (app as BocrApplication).diagnostics
+    val feedback = (app as BocrApplication).feedback
     private val _shares = Channel<Intent>(Channel.BUFFERED)
 
     /** Share-sheet intents to launch (diagnostics zips). */
@@ -74,6 +75,18 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             repository.setDiagnosticsDir(diagnostics.activeDir())
             refreshDiagnostics()
+        }
+    }
+
+    fun sendFeedbackNow() {
+        feedback.kick()
+    }
+
+    fun sendNote(text: String) {
+        viewModelScope.launch {
+            feedback.note(text, screen = "settings")
+            refreshDiagnostics()
+            if (!feedback.configured) message("Saved. Share diagnostics to send it.")
         }
     }
 

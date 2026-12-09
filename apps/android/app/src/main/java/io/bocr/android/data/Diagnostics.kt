@@ -36,7 +36,7 @@ class Diagnostics(private val context: Context) {
     /** Recorded sessions and their total size in bytes. */
     fun summary(): Pair<Int, Long> {
         val root = dir() ?: return 0 to 0L
-        val sessions = root.listFiles { file -> file.isDirectory }.orEmpty()
+        val sessions = root.listFiles { file -> file.isDirectory && file.name.startsWith("session-") }.orEmpty()
         return sessions.size to root.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 

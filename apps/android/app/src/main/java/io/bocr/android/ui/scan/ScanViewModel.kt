@@ -67,7 +67,8 @@ class ScanViewModel(
     private val bookId: Long,
     targets: List<String>,
 ) : AndroidViewModel(app), FrameSink {
-    private val repository = (app as BocrApplication).repository
+    private val app = app as BocrApplication
+    private val repository = this.app.repository
     private val _state = MutableStateFlow(ScanState(targets = targets))
     val state: StateFlow<ScanState> = _state.asStateFlow()
     private val _overlay = MutableStateFlow(OverlayState())
@@ -137,6 +138,10 @@ class ScanViewModel(
                         event.duplicate -> chip("$page ✓ (already had it)", ChipTone.Good)
                         else -> chip("$page ✓", ChipTone.Good)
                     }
+                } else if (event.unclearLines > 0u && (event.completenessPercent?.toInt() ?: 100) >= 90) {
+                    // All there, but some lines didn't read: another, steadier shot fixes them.
+                    val lines = if (event.unclearLines == 1u) "1 line" else "${event.unclearLines} lines"
+                    chip("$page: $lines unclear — hold steady for another shot", ChipTone.Warning)
                 } else {
                     val share = event.completenessPercent?.let { "about $it% captured" } ?: "partly captured"
                     chip("$page: $share — show the rest", ChipTone.Warning)
@@ -230,6 +235,8 @@ class ScanViewModel(
             runCatching { active.finish() }
             repository.invalidate()
         }
+        // Sends the session's diagnostics once its OCR is done.
+        app.feedback.kick(watchMs = FEEDBACK_WATCH_MS)
     }
 
     override fun onCleared() {
@@ -241,6 +248,7 @@ class ScanViewModel(
             // viewModelScope is gone; the app process outlives the screen.
             Thread {
                 if (!wasFinished) runCatching { active.finish() }
+                app.feedback.kick(watchMs = FEEDBACK_WATCH_MS)
                 runCatching { (active as? AutoCloseable)?.close() }
                 repository.invalidate()
             }.start()
@@ -341,6 +349,7 @@ class ScanViewModel(
         fun isBusy(detail: String): Boolean = detail.contains("slow down", ignoreCase = true)
 
         private const val TAG = "BocrScan"
+        private const val FEEDBACK_WATCH_MS = 30 * 60_000L
         private const val POLL_TIMEOUT_MS = 250u
         private const val MAX_CHIPS = 4
     }

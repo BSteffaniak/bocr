@@ -47,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -109,6 +110,7 @@ fun PageDetailScreen(
     var settingLabel by remember { mutableStateOf(false) }
     var merging by remember { mutableStateOf(false) }
     var excluding by remember { mutableStateOf(false) }
+    var reporting by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
@@ -137,6 +139,7 @@ fun PageDetailScreen(
                             DropdownMenuItem(text = { Text("Set page number") }, onClick = { menu = false; settingLabel = true })
                             DropdownMenuItem(text = { Text("Merge with…") }, onClick = { menu = false; merging = true })
                             DropdownMenuItem(text = { Text("Exclude page") }, onClick = { menu = false; excluding = true })
+                            DropdownMenuItem(text = { Text("Report a problem") }, onClick = { menu = false; reporting = true })
                         }
                     }
                 },
@@ -162,6 +165,16 @@ fun PageDetailScreen(
         }
     }
 
+    if (reporting) {
+        TextInputDialog(
+            title = "Report a problem",
+            label = "What's wrong (e.g. garbled line 3, page cut off)?",
+            confirm = "Send",
+            capitalization = KeyboardCapitalization.Sentences,
+            onConfirm = viewModel::reportProblem,
+            onDismiss = { reporting = false },
+        )
+    }
     if (settingLabel) {
         TextInputDialog(
             title = "Set page number",

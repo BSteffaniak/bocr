@@ -38,6 +38,9 @@ pub enum ScanEvent {
         complete: bool,
         /// Estimated share of the page's text captured so far, when known.
         completeness_percent: Option<u8>,
+        /// Lines of the page (all its shots fused) that still do not read
+        /// reliably.
+        unclear_lines: u32,
     },
     /// A captured page is poor and should be rescanned.
     PageNeedsAttention {

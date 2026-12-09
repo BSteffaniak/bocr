@@ -257,7 +257,7 @@ pub fn issue_message(issue: &Issue, ordered: &OrderedBook) -> String {
 pub const fn quality_note(issue: QualityIssue) -> &'static str {
     match issue {
         QualityIssue::LowConfidence => "Low recognition confidence",
-        QualityIssue::Garbled => "Many words were not recognized",
+        QualityIssue::Garbled => "Some lines could not be read reliably",
         QualityIssue::LittleText => "Less text than expected",
         QualityIssue::NoPageNumber => "No page number found",
         QualityIssue::Blurry => "The image was blurry",
@@ -277,6 +277,21 @@ pub fn page_completeness(derived: &Derived, page: &PageSlot) -> Option<f32> {
     bocr_ordering::completeness(&derived.ordered)
         .get(&page.key)
         .map(|estimate| estimate.fraction)
+}
+
+/// Whether the scan screen calls a page done, and its estimated completeness.
+///
+/// Done means the text fused from all its shots reads cleanly
+/// ([`bocr_ordering::page_text_clean`]: no more than a stray suspect line) and
+/// the page is complete when that can be estimated. The grade is not used: it
+/// belongs to the best single shot, while several imperfect shots can fuse
+/// into clean text.
+#[must_use]
+pub fn page_done(derived: &Derived, page: &PageSlot) -> (bool, Option<f32>) {
+    let completeness = page_completeness(derived, page);
+    let done = bocr_ordering::page_text_clean(page)
+        && completeness.is_none_or(|value| value >= COMPLETE_PAGE);
+    (done, completeness)
 }
 
 /// The page's display text: the user's edit or the fused OCR text.

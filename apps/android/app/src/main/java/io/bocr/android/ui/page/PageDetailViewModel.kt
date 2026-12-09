@@ -40,6 +40,26 @@ class PageDetailViewModel(app: Application, private val bookId: Long, private va
         viewModelScope.launch { repository.revision.collect { refresh() } }
     }
 
+    /** Sends a problem report about this page (its text and shots go with it). */
+    fun reportProblem(text: String) {
+        val detail = _state.value.detail ?: return
+        val app = getApplication<BocrApplication>()
+        viewModelScope.launch {
+            app.feedback.note(
+                text = text + detail.qualityNotes.joinToString(prefix = "\n\nQuality notes: ").takeIf { detail.qualityNotes.isNotEmpty() }.orEmpty(),
+                screen = "page",
+                bookId = bookId,
+                pageKey = pageKey,
+                label = detail.page.label,
+                pageText = detail.text,
+                images = detail.shots.mapNotNull { it.imagePath },
+            )
+            _events.send(
+                PageEvent.Message(if (app.feedback.configured) "Report sent to the dev machine" else "Report saved; share it from Settings"),
+            )
+        }
+    }
+
     fun refresh() {
         viewModelScope.launch {
             repository.pageDetail(bookId, pageKey).fold(

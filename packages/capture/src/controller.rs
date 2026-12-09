@@ -22,7 +22,6 @@
 
 use std::collections::BTreeMap;
 
-use bocr_ocr_models::QualityGrade;
 use bocr_vision_models::{CaptureHint, FrameAnalysis, PageSide, Quad, RegionAnalysis};
 
 /// Tunables for capture triggering.
@@ -243,7 +242,6 @@ impl CaptureController {
         trigger_id: u64,
         side: PageSide,
         label: Option<String>,
-        grade: QualityGrade,
         complete: bool,
     ) -> Option<u64> {
         let fingerprint = self
@@ -252,13 +250,7 @@ impl CaptureController {
             .and_then(|(_, regions)| regions.iter().find(|(s, _)| *s == side))
             .map(|(_, fingerprint)| *fingerprint);
         if let Some(last) = self.last.as_mut().filter(|l| l.trigger_id == trigger_id) {
-            last.results.insert(
-                side,
-                PageResult {
-                    label,
-                    complete: complete && grade != QualityGrade::Poor,
-                },
-            );
+            last.results.insert(side, PageResult { label, complete });
         }
         fingerprint
     }
@@ -556,13 +548,7 @@ mod tests {
             let analysis = make(t);
             if let Some(request) = controller.on_frame(&analysis).capture {
                 for (side, _) in &request.regions {
-                    controller.region_done(
-                        request.trigger_id,
-                        *side,
-                        Some("7".into()),
-                        QualityGrade::Good,
-                        complete,
-                    );
+                    controller.region_done(request.trigger_id, *side, Some("7".into()), complete);
                 }
                 controller.still_done(request.trigger_id);
                 triggers.push(request.trigger_id);
@@ -578,20 +564,8 @@ mod tests {
         for t in (0..3000).step_by(66) {
             if let Some(request) = controller.on_frame(&spread(t, 0xAAAA, 0x5555)).capture {
                 requests.push((t, request.clone()));
-                controller.region_done(
-                    request.trigger_id,
-                    PageSide::Left,
-                    None,
-                    QualityGrade::Good,
-                    true,
-                );
-                controller.region_done(
-                    request.trigger_id,
-                    PageSide::Right,
-                    None,
-                    QualityGrade::Good,
-                    true,
-                );
+                controller.region_done(request.trigger_id, PageSide::Left, None, true);
+                controller.region_done(request.trigger_id, PageSide::Right, None, true);
                 controller.still_done(request.trigger_id);
             }
         }
@@ -823,13 +797,7 @@ mod tests {
         }
         let trigger = trigger.expect("capture");
         assert_eq!(
-            controller.region_done(
-                trigger,
-                PageSide::Single,
-                Some("9".into()),
-                QualityGrade::Good,
-                true
-            ),
+            controller.region_done(trigger, PageSide::Single, Some("9".into()), true),
             Some(0x1234)
         );
     }

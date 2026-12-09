@@ -14,6 +14,7 @@ mod error;
 mod events;
 mod export;
 pub mod overview;
+pub mod replay;
 mod scan;
 mod voices;
 

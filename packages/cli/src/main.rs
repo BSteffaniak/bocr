@@ -67,6 +67,17 @@ enum Command {
         #[arg(long)]
         book: i64,
     },
+    /// Re-runs a recorded scan session (a `session-<id>` folder from the debug
+    /// app's diagnostics) through the current pipeline, in a fresh library
+    /// under `--out`, and prints how its pages compare with the recording.
+    Replay {
+        /// The recorded `session-<id>` directory.
+        session: PathBuf,
+        /// Where the replay's library and session record go (default:
+        /// `<session>/../replay-<session>`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Exports a book.
     Export {
         /// Book id.
@@ -93,6 +104,9 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), CoreError> {
+    if let Command::Replay { session, out } = &cli.command {
+        return replay(session, out.clone(), cli.tessdata.clone());
+    }
     let app = App::open(AppConfig {
         storage_dir: cli.library,
         tessdata_dir: cli.tessdata,
@@ -140,6 +154,7 @@ fn run(cli: Cli) -> Result<(), CoreError> {
             app.export(book, format, &out)?;
             println!("wrote {}", out.display());
         }
+        Command::Replay { .. } => unreachable!("handled above"),
     }
     Ok(())
 }
@@ -225,6 +240,103 @@ fn overview(app: &App, book_id: i64) -> Result<(), CoreError> {
         println!(
             "  - {}",
             bocr_mobile_core::overview::issue_message(issue, &derived.ordered)
+        );
+    }
+    Ok(())
+}
+
+/// One page of a session record's `pages.json`: (label, grade, done, lines).
+fn pages_of(dir: &std::path::Path) -> Vec<(String, String, bool, Vec<String>)> {
+    let Ok(json) = std::fs::read(dir.join("pages.json")) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(pages)) = serde_json::from_slice(&json) else {
+        return Vec::new();
+    };
+    pages
+        .iter()
+        .map(|page| {
+            let lines = page["lines"]
+                .as_array()
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter_map(|line| line[0].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                page["label"].as_str().unwrap_or("?").to_string(),
+                page["grade"].as_str().unwrap_or("?").to_string(),
+                page["complete"].as_bool().unwrap_or(false),
+                lines,
+            )
+        })
+        .collect()
+}
+
+fn replay(
+    session: &std::path::Path,
+    out: Option<PathBuf>,
+    tessdata: Option<PathBuf>,
+) -> Result<(), CoreError> {
+    let out = out.unwrap_or_else(|| {
+        let name = session.file_name().map_or_else(
+            || "session".into(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        session.with_file_name(format!("replay-{name}"))
+    });
+    if out.exists() {
+        std::fs::remove_dir_all(&out)?;
+    }
+    let result = bocr_mobile_core::replay::replay(
+        session,
+        &out,
+        AppConfig {
+            storage_dir: out.join("library"),
+            tessdata_dir: tessdata,
+            fast_language: "eng".to_string(),
+            best_language: "eng".to_string(),
+            ocr_workers: None,
+        },
+    )?;
+    println!(
+        "replayed {} stills -> {}",
+        result.stills,
+        result.session_dir.display()
+    );
+    let before = pages_of(session);
+    let after = pages_of(&result.session_dir);
+    println!(
+        "{:<8} {:<26} {:<26} changed lines",
+        "page", "recorded", "replayed"
+    );
+    for (label, grade, done, lines) in &after {
+        let old = before.iter().find(|(old, ..)| old == label);
+        let recorded = old.map_or_else(
+            || "-".to_string(),
+            |(_, grade, done, lines)| {
+                format!(
+                    "{grade}, {}, {} lines",
+                    if *done { "done" } else { "not done" },
+                    lines.len()
+                )
+            },
+        );
+        let changed = old.map_or(lines.len(), |(.., old_lines)| {
+            lines
+                .iter()
+                .filter(|line| !old_lines.contains(line))
+                .count()
+        });
+        println!(
+            "{label:<8} {recorded:<26} {:<26} {changed}",
+            format!(
+                "{grade}, {}, {} lines",
+                if *done { "done" } else { "not done" },
+                lines.len()
+            )
         );
     }
     Ok(())

@@ -20,6 +20,10 @@ android {
         versionCode = (findProperty("bocr.android.versionCode") as String?)?.toInt() ?: 1
         versionName = (findProperty("bocr.android.versionName") as String?) ?: "0.0.1-dev"
         manifestPlaceholders["appLabel"] = "bocr"
+        // Scan-diagnostics pairing (debug builds only, see below); empty turns it off.
+        buildConfigField("String", "FEEDBACK_URL", "\"\"")
+        buildConfigField("String", "FEEDBACK_TOKEN", "\"\"")
+        buildConfigField("String", "FEEDBACK_PIN", "\"\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Package only the ABIs the Rust core was built for (buildAndroidFfiLibs): a device
         // that finds JNA's libraries for its ABI but not ours would fail to load the core.
@@ -58,6 +62,13 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             manifestPlaceholders["appLabel"] = "bocr debug"
+            // Pairs the app with this machine's diagnostics receiver: `scripts/android.sh
+            // share` passes the receiver's address, token and certificate SHA-256.
+            fun feedback(name: String) =
+                ((findProperty("bocr.feedback.$name") as String?) ?: "").filter { it.isLetterOrDigit() || it in ":/._-" }
+            buildConfigField("String", "FEEDBACK_URL", "\"${feedback("url")}\"")
+            buildConfigField("String", "FEEDBACK_TOKEN", "\"${feedback("token")}\"")
+            buildConfigField("String", "FEEDBACK_PIN", "\"${feedback("pin")}\"")
         }
 
         release {

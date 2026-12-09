@@ -32,6 +32,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import io.bocr.android.ui.common.TextInputDialog
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,6 +58,7 @@ fun SettingsScreen(onBack: () -> Unit, viewModel: SettingsViewModel = viewModel(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     var removing by remember { mutableStateOf<VoiceFfi?>(null) }
+    var writingNote by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { viewModel.messages.collect { snackbar.showSnackbar(it) } }
     LaunchedEffect(Unit) {
         viewModel.shares.collect { intent ->
@@ -161,6 +164,36 @@ fun SettingsScreen(onBack: () -> Unit, viewModel: SettingsViewModel = viewModel(
                     Switch(checked = state.diagnosticsEnabled, onCheckedChange = viewModel::setDiagnostics)
                 },
             )
+            if (viewModel.feedback.configured) {
+                val feedback by viewModel.feedback.status.collectAsStateWithLifecycle()
+                ListItem(
+                    headlineContent = { Text("Sent automatically to ${viewModel.feedback.endpoint.removePrefix("https://")}") },
+                    supportingContent = {
+                        Text(
+                            buildString {
+                                append("Each scan goes to the dev machine once its pages are read. ")
+                                when {
+                                    feedback.sending -> append("Sending…")
+                                    feedback.lastError != null -> append("Not sent: ${feedback.lastError}")
+                                    feedback.waiting > 0 -> append("${feedback.waiting} waiting")
+                                    feedback.lastSentAt != null -> append("All sent")
+                                    else -> append("Nothing waiting")
+                                }
+                            },
+                        )
+                    },
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (viewModel.feedback.configured) {
+                    OutlinedButton(enabled = !state.diagnosticsBusy, onClick = viewModel::sendFeedbackNow) { Text("Send now") }
+                }
+                OutlinedButton(enabled = !state.diagnosticsBusy, onClick = { writingNote = true }) { Text("Note") }
+            }
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -176,12 +209,30 @@ fun SettingsScreen(onBack: () -> Unit, viewModel: SettingsViewModel = viewModel(
                 headlineContent = { Text("bocr ${BuildConfig.VERSION_NAME}") },
                 supportingContent = {
                     Text(
-                        "Works fully offline: pages, text and voices never leave this phone.\n" +
+                        (
+                            if (viewModel.feedback.configured) {
+                                "Debug build: sends scan diagnostics to the paired dev machine on your Wi-Fi. " +
+                                    "Release builds work fully offline.\n"
+                            } else {
+                                "Works fully offline: pages, text and voices never leave this phone.\n"
+                            }
+                            ) +
                             "OCR data: ${state.tessdata}",
                     )
                 },
             )
         }
+    }
+
+    if (writingNote) {
+        TextInputDialog(
+            title = "Note for the developer",
+            label = "What happened?",
+            confirm = "Send",
+            capitalization = KeyboardCapitalization.Sentences,
+            onConfirm = { text -> if (text.isNotBlank()) viewModel.sendNote(text) },
+            onDismiss = { writingNote = false },
+        )
     }
 
     removing?.let { voice ->

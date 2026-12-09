@@ -245,6 +245,8 @@ pub enum ScanEventFfi {
         /// Estimated share of the page's text captured so far (0-100), when
         /// known.
         completeness_percent: Option<u8>,
+        /// Lines (all shots of the page fused) that still do not read reliably.
+        unclear_lines: u32,
     },
     /// A captured page turned out poor and should be rescanned.
     PageNeedsAttention {

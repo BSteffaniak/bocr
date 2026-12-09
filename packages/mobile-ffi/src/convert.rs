@@ -148,6 +148,7 @@ pub fn scan_event(event: ScanEvent) -> ScanEventFfi {
             duplicate,
             complete,
             completeness_percent,
+            unclear_lines,
         } => ScanEventFfi::PageAccepted {
             observation_id,
             label,
@@ -156,6 +157,7 @@ pub fn scan_event(event: ScanEvent) -> ScanEventFfi {
             duplicate,
             complete,
             completeness_percent,
+            unclear_lines,
         },
         ScanEvent::PageNeedsAttention {
             observation_id,
