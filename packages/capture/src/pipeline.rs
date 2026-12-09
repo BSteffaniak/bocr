@@ -196,18 +196,24 @@ impl Pipeline {
         let (page_tx, page_rx) = mpsc::sync_channel::<PageJob>(config.max_queued_pages.max(1));
         let pending = Arc::new(AtomicUsize::new(0));
         let mut threads = Vec::new();
+        // Keep the stages on the fast cores: on a phone's small cores OCR
+        // takes several times as long.
+        let cores = Arc::new(crate::cores::performance_cores());
+        log::info!("capture.pipeline fast_cores={cores:?}");
 
         {
-            let (processor, reader, sink, pending) = (
+            let (processor, reader, sink, pending, cores) = (
                 processor.clone(),
                 reader.clone(),
                 sink.clone(),
                 pending.clone(),
+                cores.clone(),
             );
             threads.push(
                 std::thread::Builder::new()
                     .name("bocr-still".to_string())
                     .spawn(move || {
+                        let _ = crate::cores::pin_current_thread(&cores);
                         still_stage(&still_rx, &page_tx, &*processor, &*reader, &*sink, &pending);
                     })
                     .expect("spawn still stage"),
@@ -215,16 +221,20 @@ impl Pipeline {
         }
         let page_rx = Arc::new(Mutex::new(page_rx));
         for index in 0..reader.workers().max(1) {
-            let (reader, sink, page_rx, pending) = (
+            let (reader, sink, page_rx, pending, cores) = (
                 reader.clone(),
                 sink.clone(),
                 page_rx.clone(),
                 pending.clone(),
+                cores.clone(),
             );
             threads.push(
                 std::thread::Builder::new()
                     .name(format!("bocr-ocr-{index}"))
-                    .spawn(move || full_stage(&page_rx, &*reader, &*sink, &pending))
+                    .spawn(move || {
+                        let _ = crate::cores::pin_current_thread(&cores);
+                        full_stage(&page_rx, &*reader, &*sink, &pending);
+                    })
                     .expect("spawn OCR worker"),
             );
         }

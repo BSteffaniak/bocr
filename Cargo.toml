@@ -66,6 +66,7 @@ image                       = { version = "0.25.10", default-features = false, f
 imageproc                   = { version = "0.25.0", default-features = false }
 insta                       = { version = "1.49.0", default-features = false }
 jpeg-encoder                = { version = "0.7.1", default-features = false, features = ["std"] }
+libc                        = { version = "0.2.191", default-features = false }
 log                         = { version = "0.4.35", default-features = false }
 pdf-writer                  = { version = "0.15.0", default-features = false }
 proptest                    = { version = "1.12.0", default-features = false, features = ["std"] }

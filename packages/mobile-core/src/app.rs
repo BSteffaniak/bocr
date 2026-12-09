@@ -68,7 +68,17 @@ impl Shared {
             tessdata_dir: self.config.tessdata_dir.clone(),
             fast_language: self.config.fast_language.clone(),
             best_language: self.config.best_language.clone(),
-            workers: self.config.ocr_workers.unwrap_or(defaults.workers),
+            workers: self.config.ocr_workers.unwrap_or_else(|| {
+                // With fast and slow cores, one reader per fast core but one (the
+                // still stage runs beside them): more would share the fast cores
+                // and make each page slower.
+                let fast = bocr_capture::performance_cores().len();
+                if fast == 0 {
+                    defaults.workers
+                } else {
+                    fast.saturating_sub(1).clamp(1, defaults.workers)
+                }
+            }),
         })?);
         let _ = self.ocr.set(pool.clone());
         Ok(pool)

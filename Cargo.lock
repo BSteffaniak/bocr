@@ -220,6 +220,7 @@ version = "0.0.1-alpha.0"
 dependencies = [
  "bocr_ocr_models",
  "bocr_vision_models",
+ "libc",
  "log",
  "serde_json",
  "thiserror",
