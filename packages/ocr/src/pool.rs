@@ -11,7 +11,7 @@ use bcode_tesseract_ocr::{
 use bocr_ocr_models::{BBox, OcrLine, OcrWord, PageOcr, PageReading, QuickReading};
 use bocr_vision_models::{FrameMetrics, GrayImage};
 
-use crate::layout::{SHORT_ROW_WORDS, interpret, read_margins, rows};
+use crate::layout::{SHORT_ROW_WORDS, interpret_with, read_margins, rows};
 use crate::{OcrConfig, OcrError};
 
 /// Fraction of the page height OCR'd at the top and bottom by [`OcrPool::quick_read`].
@@ -442,18 +442,17 @@ impl OcrPool {
         options: &ReadOptions,
     ) -> Result<PageReading, OcrError> {
         let ocr = self.full_ocr_with(page, ppi, options)?;
-        let mut reading = interpret(ocr, metrics);
-        reading.occluded = options
+        let occluded: Vec<BBox> = options
             .occluded
             .iter()
-            .map(|rect| bocr_ocr_models::BBox {
+            .map(|rect| BBox {
                 left: i32::try_from(rect.left).unwrap_or(i32::MAX),
                 top: i32::try_from(rect.top).unwrap_or(i32::MAX),
                 right: i32::try_from(rect.right).unwrap_or(i32::MAX),
                 bottom: i32::try_from(rect.bottom).unwrap_or(i32::MAX),
             })
             .collect();
-        Ok(reading)
+        Ok(interpret_with(ocr, metrics, &occluded))
     }
 
     /// Full-page OCR with default [`ReadOptions`], without interpretation.
@@ -485,17 +484,37 @@ impl OcrPool {
         let image = image_view(prepared.image.as_ref())?;
         let engine = self.full.checkout()?;
         let waited = started.elapsed();
-        let detailed = engine.recognize_detailed(
-            image,
-            &DetailedOptions {
-                page_seg_mode: Some(options.layout.mode()),
-                source_ppi: self::ppi(prepared.ppi),
-                rectangle: None,
-                variables: Vec::new(),
-            },
-        )?;
+        let recognize = |image: ImageView<'_>| -> Result<Vec<OcrLine>, OcrError> {
+            Ok(convert_lines(engine.recognize_detailed(
+                image,
+                &DetailedOptions {
+                    page_seg_mode: Some(options.layout.mode()),
+                    source_ppi: self::ppi(prepared.ppi),
+                    rectangle: None,
+                    variables: Vec::new(),
+                },
+            )?))
+        };
+        let mut lines = recognize(image)?;
+        let mut columns = 1;
+        let split = if options.split_columns {
+            crate::columns::find_split(&lines, prepared.image.width, prepared.image.height)
+        } else {
+            None
+        };
+        if let Some(split) = split {
+            let mut merged = Vec::new();
+            columns = 0;
+            for (keep, left) in [(split.keep_left, true), (split.keep_right, false)] {
+                if keep {
+                    let masked = crate::columns::mask(prepared.image.as_ref(), &split, left);
+                    merged.extend(recognize(image_view(&masked)?)?);
+                    columns += 1;
+                }
+            }
+            lines = merged;
+        }
         drop(engine);
-        let mut lines = convert_lines(detailed);
         if (prepared.scale - 1.0).abs() > f32::EPSILON {
             for line in &mut lines {
                 line.bbox = unscale(line.bbox, prepared.scale);
@@ -505,7 +524,7 @@ impl OcrPool {
             }
         }
         log::debug!(
-            "ocr.full_read lines={} x_height={:?} scale={:.2} ppi={} wait_ms={} ms={}",
+            "ocr.full_read lines={} columns={columns} x_height={:?} scale={:.2} ppi={} wait_ms={} ms={}",
             lines.len(),
             prepared.x_height,
             prepared.scale,
@@ -536,8 +555,14 @@ pub struct ReadOptions {
     /// How Tesseract segments the page (default [`PageLayout::SingleColumn`]).
     pub layout: PageLayout,
     /// Areas of the page hidden by a hand or fingers (from still processing), in pixels of
-    /// the page image; recorded on the reading (default none).
+    /// the page image (default none). Words there are dropped, lines they interrupt split
+    /// and marked cut (see [`crate::interpret_with`]); recorded on the reading.
     pub occluded: Vec<bocr_vision_models::PixelRect>,
+    /// Look for two text columns in the first reading (a strip of the neighbouring page the
+    /// spread split missed) and read each column on its own, dropping a narrow cut-off
+    /// neighbour strip (default true). Costs one or two extra reads, only when a column gap
+    /// is found.
+    pub split_columns: bool,
 }
 
 /// Page segmentation for the full read.
@@ -570,6 +595,7 @@ impl Default for ReadOptions {
             max_scale: 1.0,
             layout: PageLayout::SingleColumn,
             occluded: Vec::new(),
+            split_columns: true,
         }
     }
 }
@@ -584,6 +610,7 @@ impl ReadOptions {
             max_scale: 1.0,
             layout: PageLayout::Auto,
             occluded: Vec::new(),
+            split_columns: false,
         }
     }
 }

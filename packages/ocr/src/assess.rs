@@ -15,7 +15,7 @@
 #![allow(clippy::cast_precision_loss)]
 
 use bocr_lexicon::LineAssessment;
-use bocr_ocr_models::{OcrLine, PageOcr, PageReading};
+use bocr_ocr_models::{BBox, OcrLine, PageOcr, PageReading};
 
 /// A gap between consecutive words wider than this many median word heights is a hole.
 pub const HOLE_HEIGHTS: f32 = 1.8;
@@ -46,6 +46,17 @@ fn centre_y(line: &bocr_ocr_models::OcrWord) -> f32 {
 /// Layout-suspect flag for each of `body` (indices into `ocr.lines`), in order.
 #[must_use]
 pub fn layout_suspects(ocr: &PageOcr, body: &[u32]) -> Vec<bool> {
+    layout_suspects_with(ocr, body, &[])
+}
+
+/// [`layout_suspects`] on a page partly hidden by `occluded` (page pixels): holes, missing
+/// lines and split rows explained by an occluder are not suspect.
+///
+/// Two lines on one row are not suspect either when they sit in different text columns (a
+/// vertical gap no other body line crosses, with at least [`MIN_COLUMN_LINES`] lines on each
+/// side).
+#[must_use]
+pub fn layout_suspects_with(ocr: &PageOcr, body: &[u32], occluded: &[BBox]) -> Vec<bool> {
     let lines: Vec<&OcrLine> = body
         .iter()
         .filter_map(|index| ocr.lines.get(*index as usize))
@@ -65,24 +76,42 @@ pub fn layout_suspects(ocr: &PageOcr, body: &[u32]) -> Vec<bool> {
     let (Some(height), Some(gap)) = (median(&mut heights), median(&mut gaps)) else {
         return vec![false; lines.len()];
     };
+    let occluders = crate::occlusion::padded(ocr, occluded);
     let hole = (height * HOLE_HEIGHTS).max(gap * HOLE_GAPS);
     let jump = height * JUMP_HEIGHTS;
     let mut flags: Vec<bool> = lines
         .iter()
         .map(|line| {
             line.words.windows(2).any(|pair| {
-                (pair[1].bbox.left - pair[0].bbox.right) as f32 > hole
+                let (a, b) = (&pair[0].bbox, &pair[1].bbox);
+                let hidden = crate::occlusion::stretch_occluded(
+                    &occluders,
+                    a.right,
+                    b.left,
+                    line.bbox.top,
+                    line.bbox.bottom,
+                );
+                ((b.left - a.right) as f32 > hole && !hidden)
                     || (centre_y(&pair[1]) - centre_y(&pair[0])).abs() > jump
             })
         })
         .collect();
-    flag_missing_lines(&lines, &mut flags);
+    flag_missing_lines(&lines, &occluders, &mut flags);
     for i in 0..lines.len() {
         for j in i + 1..lines.len() {
             let (a, b) = (&lines[i].bbox, &lines[j].bbox);
             let overlap = a.bottom.min(b.bottom) - a.top.max(b.top);
             let shorter = a.height().min(b.height()).max(1);
-            if overlap as f32 >= SAME_ROW_OVERLAP * shorter as f32 {
+            if (overlap as f32) < SAME_ROW_OVERLAP * shorter as f32 {
+                continue;
+            }
+            let (left, right) = if a.left <= b.left { (a, b) } else { (b, a) };
+            let (top, bottom) = (a.top.min(b.top), a.bottom.max(b.bottom));
+            let explained = right.left > left.right
+                && (crate::occlusion::stretch_occluded(
+                    &occluders, left.right, right.left, top, bottom,
+                ) || is_column_gap(&lines, left.right, right.left));
+            if !explained {
                 flags[i] = true;
                 flags[j] = true;
             }
@@ -91,14 +120,47 @@ pub fn layout_suspects(ocr: &PageOcr, body: &[u32]) -> Vec<bool> {
     flags
 }
 
-/// Flags the line after each vertical gap that probably swallowed a line.
-fn flag_missing_lines(lines: &[&OcrLine], flags: &mut [bool]) {
+/// Lines needed on each side of a vertical gap for it to separate text columns.
+pub const MIN_COLUMN_LINES: usize = 3;
+
+/// Whether the horizontal stretch `left..right` is a gap between text columns: no line
+/// crosses it and at least [`MIN_COLUMN_LINES`] lines lie on each side.
+fn is_column_gap(lines: &[&OcrLine], left: i32, right: i32) -> bool {
+    let crossing = lines
+        .iter()
+        .any(|line| line.bbox.left < left && line.bbox.right > right);
+    let before = lines.iter().filter(|line| line.bbox.right <= left).count();
+    let after = lines.iter().filter(|line| line.bbox.left >= right).count();
+    !crossing && before >= MIN_COLUMN_LINES && after >= MIN_COLUMN_LINES
+}
+
+/// Flags the line after each vertical gap that probably swallowed a line. Each line is
+/// compared with the next line below it that shares part of its width (the next line of
+/// its column); gaps covered by an occluder or holding another line of the same column
+/// (a short line) are not missing lines.
+fn flag_missing_lines(lines: &[&OcrLine], occluders: &[BBox], flags: &mut [bool]) {
     let mut order: Vec<usize> = (0..lines.len()).collect();
     order.sort_by_key(|index| lines[*index].bbox.top);
     let centre = |index: usize| (lines[index].bbox.top + lines[index].bbox.bottom) as f32 / 2.0;
-    let mut pitches: Vec<f32> = order
-        .windows(2)
-        .map(|pair| centre(pair[1]) - centre(pair[0]))
+    let pairs: Vec<(usize, usize)> = order
+        .iter()
+        .enumerate()
+        .filter_map(|(position, &index)| {
+            let line = &lines[index].bbox;
+            order[position + 1..]
+                .iter()
+                .find(|&&next| {
+                    let other = &lines[next].bbox;
+                    other.left < line.right
+                        && line.left < other.right
+                        && centre(next) > centre(index)
+                })
+                .map(|&next| (index, next))
+        })
+        .collect();
+    let mut pitches: Vec<f32> = pairs
+        .iter()
+        .map(|&(before, after)| centre(after) - centre(before))
         .filter(|pitch| *pitch > 0.0)
         .collect();
     if pitches.len() < 4 {
@@ -107,9 +169,37 @@ fn flag_missing_lines(lines: &[&OcrLine], flags: &mut [bool]) {
     let Some(pitch) = median(&mut pitches) else {
         return;
     };
-    for pair in order.windows(2) {
-        let (before, after) = (lines[pair[0]], lines[pair[1]]);
-        if centre(pair[1]) - centre(pair[0]) <= pitch * MISSING_LINE_PITCHES {
+    for &(first, second) in &pairs {
+        let (before, after) = (lines[first], lines[second]);
+        if centre(second) - centre(first) <= pitch * MISSING_LINE_PITCHES {
+            continue;
+        }
+        // A shorter line of the same column in between (ragged ends), or one cut towards
+        // this column (its continuation hidden by a hand), means nothing is missing.
+        let (span_left, span_right) = (
+            before.bbox.left.min(after.bbox.left),
+            before.bbox.right.max(after.bbox.right),
+        );
+        let between = order.iter().any(|&other| {
+            other != first
+                && other != second
+                && centre(other) > centre(first)
+                && centre(other) < centre(second)
+                && ((lines[other].bbox.left < span_right && span_left < lines[other].bbox.right)
+                    || (lines[other].cut_end && lines[other].bbox.right <= span_left)
+                    || (lines[other].cut_start && lines[other].bbox.left >= span_right))
+        });
+        if between {
+            continue;
+        }
+        let hidden = crate::occlusion::stretch_occluded(
+            occluders,
+            before.bbox.left.max(after.bbox.left),
+            before.bbox.right.min(after.bbox.right),
+            before.bbox.bottom,
+            after.bbox.top,
+        );
+        if hidden {
             continue;
         }
         let ends_sentence = before.words.last().is_some_and(|word| {
@@ -118,23 +208,31 @@ fn flag_missing_lines(lines: &[&OcrLine], flags: &mut [bool]) {
                 .ends_with(['.', '!', '?', ':'])
         });
         let short_before = before.words.len() <= 4;
-        let starts_sentence = after.words.first().is_some_and(|word| {
-            word.text
-                .trim_start_matches(['"', '\'', '\u{201c}', '\u{2018}', '('])
-                .starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit())
-        });
+        // A line cut at its start (hand, frame) may begin mid-sentence.
+        let starts_sentence = after.cut_start
+            || after.words.first().is_some_and(|word| {
+                word.text
+                    .trim_start_matches(['"', '\'', '\u{201c}', '\u{2018}', '('])
+                    .starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit())
+            });
         if !((ends_sentence || short_before) && starts_sentence) {
-            flags[pair[1]] = true;
+            flags[second] = true;
         }
     }
 }
 
 /// Plausibility of one OCR line: [`bocr_lexicon::assess_line`] over its words, suspect also
 /// when the line's [`OcrLine::layout_suspect`] is set.
+///
+/// A word at a cut end ([`OcrLine::cut_start`] / [`OcrLine::cut_end`]) may be a fragment
+/// ("ristian") and is left out of the plausibility check.
 #[must_use]
 pub fn assess_line(line: &OcrLine) -> LineAssessment {
+    let skip_first = usize::from(line.cut_start && line.words.len() > 1);
+    let skip_last = usize::from(line.cut_end && line.words.len() > 1 + skip_first);
+    let words = &line.words[skip_first..line.words.len() - skip_last];
     let mut assessment = bocr_lexicon::assess_line(
-        line.words
+        words
             .iter()
             .map(|word| (word.text.as_str(), word.confidence)),
     );

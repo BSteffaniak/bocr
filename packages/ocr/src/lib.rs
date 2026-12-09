@@ -16,10 +16,12 @@
 use std::path::PathBuf;
 
 mod assess;
+mod columns;
 #[cfg(test)]
 mod fixtures;
 mod layout;
 mod number;
+mod occlusion;
 mod pool;
 mod quality;
 mod scale;
@@ -27,20 +29,27 @@ mod scale;
 pub mod testing;
 
 pub use assess::{
-    HOLE_GAPS, HOLE_HEIGHTS, JUMP_HEIGHTS, SAME_ROW_OVERLAP, TextCheck, assess_line, check_text,
-    layout_suspects,
+    HOLE_GAPS, HOLE_HEIGHTS, JUMP_HEIGHTS, MIN_COLUMN_LINES, SAME_ROW_OVERLAP, TextCheck,
+    assess_line, check_text, layout_suspects, layout_suspects_with,
 };
 pub use bocr_lexicon::LineAssessment;
+pub use columns::NEIGHBOUR_STRIP_WIDTH;
 pub use layout::{
-    ISOLATION_PITCHES, MARGIN_ZONE, MAX_MARGIN_WORDS, MIN_NUMBER_CONFIDENCE,
-    NUMBER_ISOLATION_PITCHES, SHORT_ISOLATION_PITCHES, SHORT_ROW_WORDS, interpret,
+    HEADING_HEIGHT, ISOLATION_PITCHES, MARGIN_ZONE, MAX_MARGIN_WORDS, MIN_NUMBER_CONFIDENCE,
+    MIN_REPAIRED_NUMBER_CONFIDENCE, MIN_TITLE_NUMBER_CONFIDENCE, NOISE_CONFIDENCE,
+    NUMBER_ISOLATION_PITCHES, RUNNING_TITLE_CAPITALS, RUNNING_TITLE_ZONE, SHORT_ISOLATION_PITCHES,
+    SHORT_ROW_WORDS, interpret, interpret_with,
 };
 pub use number::{MAX_ARABIC, MAX_ROMAN, parse_page_number};
+pub use occlusion::{
+    ADJACENT_HEIGHTS, MIN_COVERED, OCCLUDER_PAD_HEIGHTS, SOUND_CONFIDENCE, TRUSTED_COVER,
+    apply_occlusion, mark_edge_cuts, trusted_occluders,
+};
 pub use pool::{JUNK_CONFIDENCE, OcrPool, PageLayout, QUICK_STRIP, ReadOptions, TARGET_X_HEIGHT};
 pub use quality::{
     ACCEPTABLE_SCORE, BLURRY_SHARPNESS, GARBLED_RATIO, GLARE_FRACTION, GOOD_SCORE,
     LITTLE_TEXT_WORDS, LOW_CONFIDENCE, MIN_CHECKED_LEN, SUSPECT_LINES_GARBLED, SUSPECT_LINES_POOR,
-    UNUSABLE_CONFIDENCE, grade,
+    UNUSABLE_CONFIDENCE, grade, grade_with,
 };
 pub use scale::{estimate_x_height, resize};
 

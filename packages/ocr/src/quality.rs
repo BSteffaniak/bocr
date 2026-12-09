@@ -1,6 +1,6 @@
 //! Page quality grading from OCR output and capture metrics.
 
-use bocr_ocr_models::{OcrWord, PageOcr, PageQuality, QualityGrade, QualityIssue};
+use bocr_ocr_models::{BBox, OcrLine, OcrWord, PageOcr, PageQuality, QualityGrade, QualityIssue};
 use bocr_vision_models::FrameMetrics;
 
 /// Scores at or above this are [`QualityGrade::Good`].
@@ -58,6 +58,13 @@ const PENALTY_BLURRY: f32 = 0.10;
 const PENALTY_GLARE: f32 = 0.08;
 const PENALTY_CLIPPED: f32 = 0.10;
 const PENALTY_NO_NUMBER: f32 = 0.05;
+/// Body lines cut by the image's side edges (at least this many, and at least
+/// [`CUT_LINES_FRACTION`] of them) make a shot partial.
+const MIN_CUT_LINES: usize = 3;
+const CUT_LINES_FRACTION: f32 = 0.2;
+/// Smallest visible fraction of the text area credited when scaling the expected amount of
+/// text of a partly occluded page.
+const MIN_VISIBLE: f32 = 0.2;
 
 fn ramp(value: f32, floor: f32, full: f32) -> f32 {
     ((value - floor) / (full - floor)).clamp(0.0, 1.0)
@@ -139,6 +146,55 @@ fn metric_issues(metrics: &FrameMetrics, issues: &mut Vec<QualityIssue>) -> f32 
     penalty
 }
 
+/// Fraction of the text area (body lines plus occluders, clipped to the page) not hidden by
+/// `occluded`, and whether any occluder covers part of it.
+#[allow(clippy::cast_precision_loss)] // pixel areas of a page are far below 2^24 squared
+fn visible_fraction(ocr: &PageOcr, body: &[&OcrLine], occluded: &[BBox]) -> (f32, bool) {
+    let Some(first) = body.first() else {
+        return (1.0, false);
+    };
+    let text = body
+        .iter()
+        .skip(1)
+        .fold(first.bbox, |acc, line| acc.union(&line.bbox));
+    let page = BBox {
+        left: 0,
+        top: 0,
+        right: i32::try_from(ocr.width).unwrap_or(i32::MAX),
+        bottom: i32::try_from(ocr.height).unwrap_or(i32::MAX),
+    };
+    let clip = |a: &BBox, b: &BBox| BBox {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    let area = |b: &BBox| (b.width().max(0) as f32) * (b.height().max(0) as f32);
+    let region = occluded.iter().fold(text, |acc, bbox| {
+        let inside = clip(bbox, &page);
+        if area(&inside) > 0.0 {
+            acc.union(&inside)
+        } else {
+            acc
+        }
+    });
+    let hidden: f32 = occluded.iter().map(|bbox| area(&clip(bbox, &region))).sum();
+    let total = area(&region).max(1.0);
+    let touches = occluded.iter().any(|bbox| area(&clip(bbox, &text)) > 0.0);
+    ((1.0 - hidden / total).clamp(MIN_VISIBLE, 1.0), touches)
+}
+
+/// Whether enough body lines are cut by the image's side edges to call the shot partial.
+fn edge_cut(body: &[&OcrLine]) -> bool {
+    let cut_lines = body
+        .iter()
+        .filter(|line| line.cut_start || line.cut_end)
+        .count();
+    #[allow(clippy::cast_precision_loss)] // line counts are small
+    let enough = cut_lines as f32 >= CUT_LINES_FRACTION * body.len() as f32;
+    cut_lines >= MIN_CUT_LINES && enough
+}
+
 /// Grades a page from its OCR output, body lines (indices into `ocr.lines`), whether a page
 /// number was found, and the capture metrics.
 ///
@@ -159,6 +215,24 @@ pub fn grade(
     body_lines: &[u32],
     has_number: bool,
     metrics: &FrameMetrics,
+) -> PageQuality {
+    grade_with(ocr, body_lines, has_number, metrics, &[])
+}
+
+/// [`grade`] for a shot partly hidden by `occluded` (hand, fingers; page pixels).
+///
+/// Hidden words are missing, not garbled: the amount of text expected (for
+/// [`QualityIssue::LittleText`] and the text component) shrinks with the visible fraction
+/// of the text area. A shot that does not show all of its text (an occluder over the text
+/// area, or at least 3 and 20% of the body lines cut by the image's side edges) gets
+/// [`QualityIssue::Clipped`] (caps the grade at Acceptable, costs 0.10 once).
+#[must_use]
+pub fn grade_with(
+    ocr: &PageOcr,
+    body_lines: &[u32],
+    has_number: bool,
+    metrics: &FrameMetrics,
+    occluded: &[BBox],
 ) -> PageQuality {
     let body: Vec<&bocr_ocr_models::OcrLine> = body_lines
         .iter()
@@ -193,16 +267,22 @@ pub fn grade(
     {
         issues.push(QualityIssue::Garbled);
     }
+    let (visible, occluded_text) = visible_fraction(ocr, &body, occluded);
     let short_ok =
         word_count > 0 && plausible_short_page(ocr, &body, mean_confidence, dictionary_ratio);
+    #[allow(clippy::cast_precision_loss)] // word counts are small
+    let (full_words, little_words) = (
+        FULL_TEXT_WORDS as f32 * visible,
+        LITTLE_TEXT_WORDS as f32 * visible,
+    );
+    #[allow(clippy::cast_precision_loss)] // word counts are small
     let text_component = if short_ok {
         1.0
     } else {
-        #[allow(clippy::cast_precision_loss)] // word counts are small
-        let amount = word_count.min(FULL_TEXT_WORDS) as f32 / FULL_TEXT_WORDS as f32;
-        amount
+        (word_count as f32 / full_words).min(1.0)
     };
-    if word_count < LITTLE_TEXT_WORDS && !short_ok {
+    #[allow(clippy::cast_precision_loss)] // word counts are small
+    if (word_count as f32) < little_words && !short_ok {
         issues.push(QualityIssue::LittleText);
     }
     let mut penalty = PENALTY_SUSPECT_LINES * suspect_lines;
@@ -211,6 +291,10 @@ pub fn grade(
         penalty += PENALTY_NO_NUMBER;
     }
     penalty += metric_issues(metrics, &mut issues);
+    if (occluded_text || edge_cut(&body)) && !issues.contains(&QualityIssue::Clipped) {
+        issues.push(QualityIssue::Clipped);
+        penalty += PENALTY_CLIPPED;
+    }
 
     let dictionary_component = if checked == 0 {
         0.0

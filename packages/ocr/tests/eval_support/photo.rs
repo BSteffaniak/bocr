@@ -58,6 +58,39 @@ impl Crop {
     };
 }
 
+/// A finger (or thumb) lying on the page: a capsule from `from` to `to` (page fractions)
+/// with `radius` in inches, rendered as soft-shaded skin of brightness `tone` (0-255).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finger {
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub radius: f32,
+    pub tone: f32,
+}
+
+impl Finger {
+    /// Bounding box in page fractions (left, top, right, bottom), clipped to the page.
+    pub fn bounds(&self, width_in: f32, height_in: f32) -> (f32, f32, f32, f32) {
+        let (ru, rv) = (self.radius / width_in, self.radius / height_in);
+        (
+            (self.from.0.min(self.to.0) - ru).max(0.0),
+            (self.from.1.min(self.to.1) - rv).max(0.0),
+            (self.from.0.max(self.to.0) + ru).min(1.0),
+            (self.from.1.max(self.to.1) + rv).min(1.0),
+        )
+    }
+
+    /// Distance (inches) of page point `(u, v)` from the finger's axis.
+    pub fn distance(&self, u: f32, v: f32, width_in: f32, height_in: f32) -> f32 {
+        let (ax, ay) = (self.from.0 * width_in, self.from.1 * height_in);
+        let (bx, by) = (self.to.0 * width_in, self.to.1 * height_in);
+        let (px, py) = (u * width_in, v * height_in);
+        let (dx, dy) = (bx - ax, by - ay);
+        let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+        ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
+    }
+}
+
 /// How a photo is degraded. Lengths are in photo pixels unless stated.
 #[derive(Clone, Debug)]
 pub struct Degradation {
@@ -86,6 +119,11 @@ pub struct Degradation {
     pub glare: f32,
     /// Page-outline detection error (fraction of page width per corner).
     pub quad_jitter: f32,
+    /// Fingers resting on the page.
+    pub fingers: Vec<Finger>,
+    /// Width of a strip of the neighbouring page left of this one that the page outline
+    /// wrongly includes (fraction of the page width; 0: none).
+    pub neighbour: f32,
 }
 
 impl Degradation {
@@ -105,6 +143,8 @@ impl Degradation {
             crop: Crop::FULL,
             glare: 0.0,
             quad_jitter: 0.0,
+            fingers: Vec::new(),
+            neighbour: 0.0,
         }
     }
 
@@ -124,6 +164,8 @@ impl Degradation {
             crop: Crop::FULL,
             glare: 0.0,
             quad_jitter: 0.004,
+            fingers: Vec::new(),
+            neighbour: 0.0,
         }
     }
 }
@@ -351,6 +393,137 @@ fn convolve(img: &mut [f32], w: usize, h: usize, kernel: &[f32], horizontal: boo
     }
 }
 
+/// `value` with any finger covering page point `(u, v)` drawn over it: a rounded,
+/// side-lit cylinder of skin with a soft edge and a faint texture.
+#[allow(clippy::too_many_arguments)]
+fn skin(
+    fingers: &[Finger],
+    value: f32,
+    u: f32,
+    v: f32,
+    width_in: f32,
+    height_in: f32,
+    x: usize,
+    y: usize,
+) -> f32 {
+    let mut value = value;
+    for finger in fingers {
+        let d = finger.distance(u, v, width_in, height_in) / finger.radius;
+        if d >= 1.0 {
+            continue;
+        }
+        let round = (1.0 - d * d).max(0.0).sqrt();
+        let texture = 4.0 * (((x * 13 + y * 7) % 11) as f32 / 10.0 - 0.5);
+        let shaded = finger.tone * (0.62 + 0.38 * round) + texture;
+        // Soft edge over the outer 15% of the radius; a faint shadow just outside it.
+        let alpha = ((1.0 - d) / 0.15).clamp(0.0, 1.0);
+        value = value * (1.0 - alpha) + shaded * alpha;
+    }
+    value
+}
+
+/// The page with a strip (`fraction` of its width) of a neighbouring page on its left,
+/// separated by a darker gutter.
+fn with_neighbour_strip(page: &SyntheticPage, render: &GrayImage, fraction: f32) -> GrayImage {
+    let mut neighbour = page.clone();
+    // Different text on the neighbouring page: the body starts elsewhere.
+    let shift = neighbour.paragraphs.len() / 2;
+    neighbour.paragraphs.rotate_left(shift);
+    let other = neighbour.render();
+    let (w, h) = (render.width as usize, render.height as usize);
+    let strip = (w as f32 * fraction).round() as usize;
+    let total = w + strip;
+    let mut data = vec![255_u8; total * h];
+    let gutter = (w as f32 * 0.03) as usize;
+    for y in 0..h {
+        for x in 0..total {
+            let value = if x < strip {
+                other.data[y * w + (w - strip + x)]
+            } else {
+                render.data[y * w + (x - strip)]
+            };
+            let distance = x.abs_diff(strip) as f32 / gutter.max(1) as f32;
+            let shade = if distance < 1.0 {
+                0.55 + 0.45 * distance
+            } else {
+                1.0
+            };
+            data[y * total + x] = (f32::from(value) * shade).round() as u8;
+        }
+    }
+    GrayImage::new(total as u32, h as u32, data)
+}
+
+/// Whether a truth word comes within `pad_in` inches of any finger's actual shape.
+fn under_finger(
+    w: &TruthWord,
+    fingers: &[Finger],
+    width_in: f32,
+    height_in: f32,
+    pad_in: f32,
+) -> bool {
+    (0..=8).any(|i| {
+        (0..=2).any(|j| {
+            let u = w.left + (w.right - w.left) * i as f32 / 8.0;
+            let v = w.top + (w.bottom - w.top) * j as f32 / 2.0;
+            fingers
+                .iter()
+                .any(|f| f.distance(u, v, width_in, height_in) < f.radius + pad_in)
+        })
+    })
+}
+
+/// Body text not hidden by `fingers`: words whose box keeps `pad_in` inches clear of every
+/// finger's actual shape, per line (empty lines dropped).
+pub fn unhidden_truth(
+    lines: &[Vec<TruthWord>],
+    fingers: &[Finger],
+    width_in: f32,
+    height_in: f32,
+    pad_in: f32,
+) -> Vec<String> {
+    lines
+        .iter()
+        .map(|words| {
+            words
+                .iter()
+                .filter(|w| !under_finger(w, fingers, width_in, height_in, pad_in))
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// The visible runs of words of each line (a finger splits a line into pieces).
+pub fn unhidden_segments(
+    lines: &[Vec<TruthWord>],
+    fingers: &[Finger],
+    width_in: f32,
+    height_in: f32,
+    pad_in: f32,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for words in lines {
+        let mut run: Vec<&str> = Vec::new();
+        for w in words {
+            if under_finger(w, fingers, width_in, height_in, pad_in) {
+                if !run.is_empty() {
+                    out.push(run.join(" "));
+                    run.clear();
+                }
+            } else {
+                run.push(w.text.as_str());
+            }
+        }
+        if !run.is_empty() {
+            out.push(run.join(" "));
+        }
+    }
+    out
+}
+
 /// Renders `page` and photographs it with `degradation`.
 pub fn photograph(page: &SyntheticPage, degradation: &Degradation, seed: u64) -> Photo {
     let mut rng = Rng::new(seed);
@@ -361,9 +534,13 @@ pub fn photograph(page: &SyntheticPage, degradation: &Degradation, seed: u64) ->
         ppi: render_ppi,
         ..page.clone()
     };
-    let render = rendered.render();
+    let mut render = rendered.render();
+    let widen = 1.0 + d.neighbour;
+    if d.neighbour > 0.0 {
+        render = with_neighbour_strip(&rendered, &render, d.neighbour);
+    }
     let (page_w, page_h) = (
-        f64::from(page.width_in * photo_ppi),
+        f64::from(page.width_in * widen * photo_ppi),
         f64::from(page.height_in * photo_ppi),
     );
 
@@ -449,6 +626,7 @@ pub fn photograph(page: &SyntheticPage, degradation: &Degradation, seed: u64) ->
             } else {
                 45.0 + 10.0 * ((x / 7 + y / 11) % 3) as f32
             };
+            let value = skin(&d.fingers, value, u, v, page.width_in, page.height_in, x, y);
             img[y * w + x] = value;
         }
     }

@@ -96,3 +96,18 @@ pub fn page(lines: Vec<OcrLine>) -> PageOcr {
         lines,
     }
 }
+
+/// What OCR reads under a hand: words mostly inside `hand` become low-confidence junk.
+pub fn smudge(ocr: &mut PageOcr, hand: &bocr_ocr_models::BBox) {
+    for line in &mut ocr.lines {
+        for word in &mut line.words {
+            let b = &word.bbox;
+            let rows = hand.bottom.min(b.bottom) - hand.top.max(b.top);
+            let cols = hand.right.min(b.right) - hand.left.max(b.left);
+            if rows * 2 >= b.height() && cols * 2 >= b.width() {
+                word.text = "~|".to_string();
+                word.confidence = 15.0;
+            }
+        }
+    }
+}

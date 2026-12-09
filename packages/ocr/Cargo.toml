@@ -24,6 +24,7 @@ bocr_ocr      = { workspace = true, features = ["testing"] }
 bocr_ordering = { workspace = true }
 bocr_ordering_models = { workspace = true }
 bocr_vision   = { workspace = true }
+serde_json    = { workspace = true }
 
 [features]
 default          = []

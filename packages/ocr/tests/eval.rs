@@ -11,12 +11,19 @@
 //! Two tests: `ocr_accuracy_on_simulated_photos` (single shots, ~1 min) and
 //! `multi_shot_fusion_on_simulated_photos` (2-3 shots per page fused by `bocr_ordering`).
 //!
+//! Degradations include hands (`hand *`: synthetic fingers in light and dark skin tones;
+//! their true boxes are passed as `ReadOptions::occluded`, as vision will, and truth is the
+//! text not under them) and a strip of the neighbouring page inside the page outline
+//! (`neighbour*`). After the WER columns each row lists the junk words per variant: body
+//! words that are no word of the page (finger-edge glyphs, neighbour text).
+//!
 //! Environment:
 //! * `BOCR_EVAL_VARIANTS=baseline,new,...` selects pipeline variants (default
 //!   `baseline,new`; `all` runs every one). `baseline` is the old pipeline (Sauvola-binarized
-//!   input, page-height ppi, automatic layout); `new` is the defaults; the others isolate
-//!   one change each (`gray`, `oracle-ppi`, `gray-xh`, `gray-xh-up`, `gray-auto`, `gray-col`,
-//!   `gray-block`, `gray-col-up`, `bin-col`).
+//!   input, page-height ppi, automatic layout); `new` is the defaults (with occluder boxes);
+//!   the others isolate one change each (`gray`, `oracle-ppi`, `gray-xh`, `gray-xh-up`,
+//!   `gray-auto`, `gray-col`, `gray-block`, `gray-col-up`, `bin-col`, `new-blind`: no
+//!   occluder boxes, `new-nocol`: no column split, `new-auto`: automatic layout).
 //! * `BOCR_EVAL_FILTER=crop` only runs degradations whose name contains the text
 //! * `BOCR_EVAL_PAGES=2` pages per degradation
 //! * `BOCR_EVAL_DUMP=1` prints every OCR line with its truth CER and suspect flag
@@ -46,7 +53,10 @@ use bocr_ocr_models::{OcrLine, PageReading};
 use bocr_vision::models::{PageSide, ProcessedPage};
 use bocr_vision::{ProcessConfig, process_still};
 use eval_support::corpus::CORPUS;
-use eval_support::photo::{Crop, Degradation, loose_truth, photograph, truth_lines, visible_truth};
+use eval_support::photo::{
+    Crop, Degradation, Finger, loose_truth, photograph, truth_lines, unhidden_segments,
+    unhidden_truth, visible_truth,
+};
 use eval_support::score::{Errors, line_cer, page_errors};
 
 /// A line whose CER against the truth exceeds this is garbled.
@@ -157,6 +167,58 @@ fn degradations() -> Vec<Degradation> {
                 v1: 0.62,
             },
             ..phone("zoom middle", 34.0)
+        },
+        Degradation {
+            fingers: vec![
+                Finger {
+                    from: (-0.05, 0.33),
+                    to: (0.32, 0.40),
+                    radius: 0.32,
+                    tone: 205.0,
+                },
+                Finger {
+                    from: (-0.05, 0.47),
+                    to: (0.27, 0.52),
+                    radius: 0.3,
+                    tone: 200.0,
+                },
+            ],
+            ..phone("hand light", 20.0)
+        },
+        Degradation {
+            fingers: vec![
+                Finger {
+                    from: (0.62, 1.05),
+                    to: (0.55, 0.70),
+                    radius: 0.33,
+                    tone: 95.0,
+                },
+                Finger {
+                    from: (0.88, 1.05),
+                    to: (0.80, 0.78),
+                    radius: 0.36,
+                    tone: 85.0,
+                },
+            ],
+            ..phone("hand dark", 20.0)
+        },
+        Degradation {
+            fingers: vec![Finger {
+                from: (1.05, 0.22),
+                to: (0.66, 0.28),
+                radius: 0.34,
+                tone: 150.0,
+            }],
+            ..phone("hand side", 20.0)
+        },
+        Degradation {
+            neighbour: 0.2,
+            ..phone("neighbour", 20.0)
+        },
+        Degradation {
+            neighbour: 0.3,
+            curl: 0.03,
+            ..phone("neighbour curl", 20.0)
         },
     ]
 }
@@ -343,8 +405,58 @@ fn variants() -> Vec<Variant> {
             name: "new",
             process: ProcessConfig::default(),
             read: |pool, page, _| {
+                pool.full_read_with(
+                    &page.ocr_input,
+                    page.estimated_ppi,
+                    &page.metrics,
+                    &ReadOptions {
+                        occluded: page.occluded.clone(),
+                        ..ReadOptions::default()
+                    },
+                )
+                .expect("read")
+            },
+        },
+        Variant {
+            name: "new-blind",
+            process: ProcessConfig::default(),
+            read: |pool, page, _| {
                 pool.full_read(&page.ocr_input, page.estimated_ppi, &page.metrics)
                     .expect("read")
+            },
+        },
+        Variant {
+            name: "new-nocol",
+            process: ProcessConfig::default(),
+            read: |pool, page, _| {
+                pool.full_read_with(
+                    &page.ocr_input,
+                    page.estimated_ppi,
+                    &page.metrics,
+                    &ReadOptions {
+                        occluded: page.occluded.clone(),
+                        split_columns: false,
+                        ..ReadOptions::default()
+                    },
+                )
+                .expect("read")
+            },
+        },
+        Variant {
+            name: "new-auto",
+            process: ProcessConfig::default(),
+            read: |pool, page, _| {
+                pool.full_read_with(
+                    &page.ocr_input,
+                    page.estimated_ppi,
+                    &page.metrics,
+                    &ReadOptions {
+                        occluded: page.occluded.clone(),
+                        layout: PageLayout::Auto,
+                        ..ReadOptions::default()
+                    },
+                )
+                .expect("read")
             },
         },
     ]
@@ -375,6 +487,9 @@ struct Outcome {
     dewarped: bool,
     /// Truth lines no OCR line matches (CER > 0.5 against all).
     missing: Vec<String>,
+    /// Body words that are no word of the page's text (junk: finger edges, the
+    /// neighbouring page).
+    junk: usize,
 }
 
 fn page_for(seed: u64) -> SyntheticPage {
@@ -395,16 +510,42 @@ fn run(pool: &OcrPool, job: &Job, variants: &[Variant]) -> Outcome {
     let seed = job.page_seed * 1000 + job.degradation.name.len() as u64;
     let photo = photograph(&page, &job.degradation, seed);
     let all_truth = truth_lines(&photo.rendered);
-    let strict = visible_truth(&all_truth, job.degradation.crop);
-    let loose = loose_truth(&all_truth, job.degradation.crop);
+    let fingers = &job.degradation.fingers;
+    let (width_in, height_in) = (page.width_in, page.height_in);
+    // Words touching a finger (or within a fifth of a body line of it) are not recoverable.
+    let pad_in = page.body_pt / 72.0 * 0.2;
+    let (strict, loose) = if fingers.is_empty() {
+        (
+            visible_truth(&all_truth, job.degradation.crop),
+            loose_truth(&all_truth, job.degradation.crop),
+        )
+    } else {
+        let visible = unhidden_truth(&all_truth, fingers, width_in, height_in, pad_in);
+        (visible.clone(), visible)
+    };
     let started = Instant::now();
-    let processed = process_still(
+    let mut processed = process_still(
         &photo.image,
         &[(PageSide::Single, photo.quad)],
         &variant.process,
     )
     .expect("process");
-    let processed = &processed[0];
+    let processed = &mut processed[0];
+    // The occluder boxes vision would report: the fingers' true boxes on the page.
+    let (w, h) = (processed.gray.width as f32, processed.gray.height as f32);
+    processed.occluded = fingers
+        .iter()
+        .map(|finger| {
+            let (l, t, r, b) = finger.bounds(width_in, height_in);
+            bocr_vision::models::PixelRect {
+                left: (l * w).floor() as u32,
+                top: (t * h).floor() as u32,
+                right: (r * w).ceil() as u32,
+                bottom: (b * h).ceil() as u32,
+            }
+        })
+        .collect();
+    let processed = &*processed;
     if let Ok(dir) = std::env::var("BOCR_EVAL_SAVE") {
         let stem = format!(
             "{dir}/{}-{}-{}",
@@ -455,7 +596,18 @@ fn run(pool: &OcrPool, job: &Job, variants: &[Variant]) -> Outcome {
             None => {}
         }
     }
-    let candidates: Vec<String> = strict.iter().chain(&loose).cloned().collect();
+    // Lines a hand splits are read as pieces: each visible run is a valid line.
+    let segments = unhidden_segments(&all_truth, fingers, width_in, height_in, pad_in);
+    let candidates: Vec<String> = strict
+        .iter()
+        .chain(&loose)
+        .chain(if fingers.is_empty() {
+            &[][..]
+        } else {
+            &segments[..]
+        })
+        .cloned()
+        .collect();
     let errors = page_errors(&truth, &texts);
     let lines = body
         .iter()
@@ -474,6 +626,16 @@ fn run(pool: &OcrPool, job: &Job, variants: &[Variant]) -> Outcome {
         .filter(|t| texts.iter().all(|o| eval_support::score::cer(t, o) > 0.5))
         .cloned()
         .collect();
+    let known: std::collections::BTreeSet<String> = all_truth
+        .iter()
+        .flatten()
+        .map(|word| eval_support::score::normalize(&word.text))
+        .collect();
+    let junk = texts
+        .iter()
+        .flat_map(|line| line.split(' '))
+        .filter(|word| !word.is_empty() && !known.contains(&eval_support::score::normalize(word)))
+        .count();
     Outcome {
         degradation: job.degradation.name,
         variant: job.variant,
@@ -483,6 +645,7 @@ fn run(pool: &OcrPool, job: &Job, variants: &[Variant]) -> Outcome {
         grade: format!("{:?}", reading.quality.grade),
         dewarped: processed.dewarped,
         missing,
+        junk,
     }
 }
 
@@ -642,7 +805,18 @@ fn ocr_accuracy_on_simulated_photos() {
             }
             print!("| {} ({})  ", pct(errors.wer()), pct(errors.cer()));
         }
-        println!();
+        let junk: Vec<String> = chosen
+            .iter()
+            .map(|&v| {
+                let junk: usize = results
+                    .iter()
+                    .filter(|o| o.variant == v && o.degradation == degradation.name)
+                    .map(|o| o.junk)
+                    .sum();
+                junk.to_string()
+            })
+            .collect();
+        println!("  junk words {}", junk.join("/"));
     }
     print!("{:<14}", "ALL");
     for &v in &chosen {
@@ -689,11 +863,30 @@ fn read_shot(pool: &OcrPool, page: &SyntheticPage, shot: &Shot) -> (PageReading,
     )
     .expect("process");
     let processed = &processed[0];
+    let (w, h) = (processed.gray.width as f32, processed.gray.height as f32);
+    let occluded = shot
+        .degradation
+        .fingers
+        .iter()
+        .map(|finger| {
+            let (l, t, r, b) = finger.bounds(page.width_in, page.height_in);
+            bocr_vision::models::PixelRect {
+                left: (l * w).floor() as u32,
+                top: (t * h).floor() as u32,
+                right: (r * w).ceil() as u32,
+                bottom: (b * h).ceil() as u32,
+            }
+        })
+        .collect();
     let reading = pool
-        .full_read(
+        .full_read_with(
             &processed.ocr_input,
             processed.estimated_ppi,
             &processed.metrics,
+            &ReadOptions {
+                occluded,
+                ..ReadOptions::default()
+            },
         )
         .expect("read");
     (reading, truth)
@@ -711,8 +904,8 @@ fn observation(id: i64, reading: &PageReading) -> bocr_ordering_models::Observat
         body: reading.body().cloned().collect(),
         quality_score: reading.quality.score,
         grade: reading.quality.grade,
-        occluded: Vec::new(),
-        page_size: (0, 0),
+        occluded: reading.occluded.clone(),
+        page_size: (reading.ocr.width, reading.ocr.height),
     }
 }
 
@@ -777,6 +970,29 @@ fn multi_shot_fusion_on_simulated_photos() {
                     ..phone("glare", 20.0)
                 },
                 phone("phone", 20.0),
+            ],
+        ),
+        (
+            "hand moved",
+            vec![
+                Degradation {
+                    fingers: vec![Finger {
+                        from: (-0.05, 0.33),
+                        to: (0.45, 0.40),
+                        radius: 0.32,
+                        tone: 200.0,
+                    }],
+                    ..phone("hand left", 20.0)
+                },
+                Degradation {
+                    fingers: vec![Finger {
+                        from: (1.05, 0.6),
+                        to: (0.5, 0.66),
+                        radius: 0.34,
+                        tone: 95.0,
+                    }],
+                    ..phone("hand right", 20.0)
+                },
             ],
         ),
         (

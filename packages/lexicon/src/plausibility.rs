@@ -30,6 +30,13 @@ const NGRAM_MIDPOINT: f32 = -2.65;
 const NGRAM_SPREAD: f32 = 0.35;
 /// Score bonus for capitalized unknown words (names are often unusual spellings).
 const NAME_BONUS: f32 = 0.6;
+/// Fewest letters of a name a clean line vouches for (see [`assess_line`]).
+const MIN_NAME_LETTERS: usize = 4;
+/// Lowest word confidence (0-100) of a name a clean line vouches for: garbage that happens
+/// to be capitalized ("Eypvesias") is read with near-zero confidence, real names with 70+.
+pub const NAME_CONFIDENCE: f32 = 65.0;
+/// Score a vouched-for name gets.
+const VOUCHED_NAME: f32 = 0.9;
 
 /// Word confidence (0-100) below which a word's goodness starts to drop.
 pub const CONFIDENT_WORD: f32 = 60.0;
@@ -362,6 +369,19 @@ fn is_number(core: &str) -> bool {
     )
 }
 
+/// The word of `word,1` / `word.12` / `word’1`: a footnote reference set as a superscript
+/// that OCR read inline after the word's punctuation.
+fn footnoted(core: &str) -> Option<&str> {
+    let digits = core.len() - core.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    if !(1..=2).contains(&digits) {
+        return None;
+    }
+    let head = &core[..core.len() - digits];
+    let word = head.trim_end_matches(is_edge_punctuation);
+    (word.len() < head.len() && word.chars().count() >= 2 && word.chars().all(char::is_alphabetic))
+        .then_some(word)
+}
+
 /// Plausibility of one alphabetic core (letters and apostrophes only, non-empty).
 fn assess_letters(core: &str) -> WordAssessment {
     let letters = core.chars().filter(|c| c.is_alphabetic()).count();
@@ -387,7 +407,16 @@ fn assess_letters(core: &str) -> WordAssessment {
     if core.is_ascii() && is_roman(core) && (all_upper || letters <= 4) {
         return WordAssessment::new(0.9, WordKind::Roman);
     }
+    if lower.is_ascii() && stray_q(&lower) {
+        return WordAssessment::new(0.08, WordKind::Junk);
+    }
     if lower.is_ascii() && near_miss(&lower) {
+        // A long capitalized word one confusion away from a dictionary word is as likely
+        // a name ("Nyssa") as damage; it stays implausible unless its line vouches for it
+        // (see [`assess_line`]).
+        if first_upper && rest_lower && letters > MIN_NAME_LETTERS {
+            return WordAssessment::new(0.3, WordKind::Name);
+        }
         return WordAssessment::new(0.08, WordKind::Junk);
     }
     let Some(log_prob) = spelling(&lower) else {
@@ -403,6 +432,28 @@ fn assess_letters(core: &str) -> WordAssessment {
     } else {
         WordAssessment::new(score, WordKind::Unknown)
     }
+}
+
+/// Whether a (non-dictionary) lowercase word has a `q` not followed by `u`: English
+/// spells `qu`; a final or inner `q` is a misread `d`/`g` ("faileq", "attentjq").
+fn stray_q(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'q' && bytes.get(index + 1) != Some(&b'u'))
+}
+
+/// Whether a word ends in doubled clause punctuation (`extre,,`, `word;,`): print never
+/// sets two commas or semicolons in a row; OCR reads specks or a cut word end that way.
+fn doubled_punctuation(token: &str) -> bool {
+    let tail: Vec<char> = token
+        .chars()
+        .rev()
+        .take_while(|c| !c.is_alphanumeric())
+        .collect();
+    tail.windows(2)
+        .any(|pair| matches!(pair[0], ',' | ';') && matches!(pair[1], ',' | ';'))
 }
 
 /// `McX`, `MacX`, `O'X`, `D'X` style names.
@@ -450,6 +501,9 @@ pub fn assess_word(token: &str) -> WordAssessment {
     if token.is_empty() {
         return WordAssessment::new(0.0, WordKind::Junk);
     }
+    if !core.is_empty() && doubled_punctuation(token) {
+        return WordAssessment::new(0.1, WordKind::Junk);
+    }
     if core.is_empty() {
         let plausible = PUNCTUATION_TOKENS.contains(&token)
             || token.chars().all(|c| matches!(c, '.' | '\u{2026}'))
@@ -468,6 +522,9 @@ pub fn assess_word(token: &str) -> WordAssessment {
         .filter(|base| !base.is_empty())
         .unwrap_or(core);
     if core.chars().any(|c| c.is_ascii_digit()) {
+        if let Some(word) = footnoted(core) {
+            return assess_word(word);
+        }
         return if is_number(core) {
             WordAssessment::new(1.0, WordKind::Number)
         } else {
@@ -535,48 +592,19 @@ fn confidence_factor(confidence: f32) -> f32 {
 ///
 /// Each word's goodness is its [`assess_word`] score times a confidence factor; the line's
 /// badness is the character-weighted mean of `1 - goodness`. A lone digit between words is
-/// damage (`2` for `a`). The line is suspect when a word looks damaged
-/// ([`LineAssessment::damaged_words`]), the badness exceeds [`SUSPECT_LINE_BADNESS`] or the
-/// mean confidence is below [`SUSPECT_LINE_CONFIDENCE`]. An empty line is suspect.
+/// damage (`2` for `a`) unless it reads as a footnote reference or a numbering
+/// (`wealth, 1 the`, `1 Corinthians`, `chapter 7,`). Capitalized words that are not in the
+/// dictionary ([`WordKind::Name`], at least 4 letters, confidence at least
+/// [`NAME_CONFIDENCE`]) count as plausible names when the rest of the line vouches for
+/// them: every other word plausible and not damaged, and at least as many other words as
+/// names (Greek and Russian names spell unlike English: "Nazianzus", "Evdokimov"). The line
+/// is suspect when a word looks damaged ([`LineAssessment::damaged_words`]), the badness
+/// exceeds [`SUSPECT_LINE_BADNESS`] or the mean confidence is below
+/// [`SUSPECT_LINE_CONFIDENCE`]. An empty line is suspect.
 #[must_use]
 pub fn assess_line<'a>(words: impl IntoIterator<Item = (&'a str, f32)>) -> LineAssessment {
-    let mut total = 0.0;
-    let mut bad = 0.0;
-    let mut confidence = 0.0;
-    let mut count = 0_u32;
-    let mut implausible = 0_u32;
-    let mut damaged = 0_u32;
-    // Each word is scored once its successor is known (a lone digit needs both neighbours).
-    let mut previous: Option<&str> = None;
-    let mut pending: Option<(&str, f32)> = None;
-    let mut words = words.into_iter();
-    loop {
-        let next = words.next();
-        if let Some((text, word_confidence)) = pending {
-            let mut assessment = assess_word(text);
-            if assessment.kind == WordKind::Number
-                && is_stray_digit(previous, text, next.map(|(next, _)| next))
-            {
-                assessment = WordAssessment::new(0.1, WordKind::Junk);
-            }
-            let w = weight(text);
-            let goodness = assessment.score * confidence_factor(word_confidence);
-            total += w;
-            bad = w.mul_add(1.0 - goodness, bad);
-            confidence += word_confidence;
-            count += 1;
-            implausible += u32::from(assessment.score < IMPLAUSIBLE_WORD);
-            damaged += u32::from(
-                assessment.kind == WordKind::Junk && text.chars().any(char::is_alphanumeric),
-            );
-            previous = Some(text);
-        }
-        pending = next;
-        if pending.is_none() {
-            break;
-        }
-    }
-    if count == 0 {
+    let words: Vec<(&str, f32)> = words.into_iter().collect();
+    if words.is_empty() {
         return LineAssessment {
             score: 0.0,
             badness: 1.0,
@@ -584,8 +612,36 @@ pub fn assess_line<'a>(words: impl IntoIterator<Item = (&'a str, f32)>) -> LineA
             ..LineAssessment::default()
         };
     }
+    let mut assessed: Vec<WordAssessment> = words
+        .iter()
+        .enumerate()
+        .map(|(index, (text, _))| {
+            let assessment = assess_word(text);
+            let before = index.checked_sub(1).map(|prev| words[prev].0);
+            let after = words.get(index + 1).map(|(next, _)| *next);
+            if assessment.kind == WordKind::Number && is_stray_digit(before, text, after) {
+                WordAssessment::new(0.1, WordKind::Junk)
+            } else {
+                assessment
+            }
+        })
+        .collect();
+    vouch_for_names(&words, &mut assessed);
+    let (mut total, mut bad, mut confidence) = (0.0, 0.0, 0.0);
+    let (mut implausible, mut damaged) = (0_u32, 0_u32);
+    for ((text, word_confidence), assessment) in words.iter().zip(&assessed) {
+        let w = weight(text);
+        let goodness = assessment.score * confidence_factor(*word_confidence);
+        total += w;
+        bad = w.mul_add(1.0 - goodness, bad);
+        confidence += word_confidence;
+        implausible += u32::from(assessment.score < IMPLAUSIBLE_WORD);
+        damaged +=
+            u32::from(assessment.kind == WordKind::Junk && text.chars().any(char::is_alphanumeric));
+    }
+    let count = u32::try_from(words.len()).unwrap_or(u32::MAX);
     #[allow(clippy::cast_precision_loss)] // word counts are small
-    let mean_confidence = confidence / count as f32;
+    let mean_confidence = confidence / words.len() as f32;
     let badness = (bad / total).clamp(0.0, 1.0);
     LineAssessment {
         score: 1.0 - badness,
@@ -597,6 +653,38 @@ pub fn assess_line<'a>(words: impl IntoIterator<Item = (&'a str, f32)>) -> LineA
         suspect: badness > SUSPECT_LINE_BADNESS
             || mean_confidence < SUSPECT_LINE_CONFIDENCE
             || damaged > 0,
+    }
+}
+
+/// Raises confident capitalized names to [`VOUCHED_NAME`] when the rest of the line is
+/// clean (see [`assess_line`]).
+fn vouch_for_names(words: &[(&str, f32)], assessed: &mut [WordAssessment]) {
+    let is_candidate = |(text, confidence): &(&str, f32), assessment: &WordAssessment| {
+        assessment.kind == WordKind::Name
+            && *confidence >= NAME_CONFIDENCE
+            && text.chars().filter(|c| c.is_alphabetic()).count() >= MIN_NAME_LETTERS
+    };
+    let mut names = 0_usize;
+    let mut others = 0_usize;
+    for (word, assessment) in words.iter().zip(assessed.iter()) {
+        if is_candidate(word, assessment) {
+            names += 1;
+        } else if assessment.score < IMPLAUSIBLE_WORD
+            || (assessment.kind == WordKind::Junk && word.0.chars().any(char::is_alphanumeric))
+            || word.1 < NAME_CONFIDENCE
+        {
+            return;
+        } else {
+            others += 1;
+        }
+    }
+    if names == 0 || others < names {
+        return;
+    }
+    for (word, assessment) in words.iter().zip(assessed.iter_mut()) {
+        if is_candidate(word, assessment) {
+            assessment.score = assessment.score.max(VOUCHED_NAME);
+        }
     }
 }
 
@@ -612,12 +700,42 @@ fn is_stray_digit(before: Option<&str>, text: &str, after: Option<&str>) -> bool
         let core = text.trim_matches(is_edge_punctuation);
         !core.is_empty() && core.chars().all(char::is_alphabetic)
     };
+    // A footnote reference after punctuation ("wealth, 1 the"), a numbering after a
+    // capitalized word ("Corinthians 7", "Chapter 7") or before one ("1 Corinthians"), or
+    // a number closing a clause ("chapter 7, shows") is a number, not a misread letter.
+    let after_punctuation =
+        before.is_some_and(|before| before.ends_with(is_edge_punctuation) && wordish(before));
+    let capitalized = |text: &str| {
+        text.trim_matches(is_edge_punctuation)
+            .chars()
+            .next()
+            .is_some_and(char::is_uppercase)
+    };
+    let numbering = before.is_some_and(|before| {
+        capitalized(before)
+            || NUMBERING_WORDS.contains(
+                &before
+                    .trim_matches(is_edge_punctuation)
+                    .to_lowercase()
+                    .as_str(),
+            )
+    }) || after.is_some_and(capitalized);
+    if after_punctuation || numbering || text.ends_with(is_edge_punctuation) {
+        return false;
+    }
     match (before, after) {
         (Some(before), Some(after)) => wordish(before) && wordish(after),
         (None, Some(word)) | (Some(word), None) => wordish(word),
         (None, None) => false,
     }
 }
+
+/// Words a lone number may follow.
+const NUMBERING_WORDS: &[&str] = &[
+    "chapter", "chapters", "verse", "verses", "page", "pages", "part", "book", "volume", "vol",
+    "no", "number", "homily", "homilies", "psalm", "psalms", "section", "act", "canto", "line",
+    "lines", "figure", "fig", "table", "note", "notes", "letter", "sermon", "sermons",
+];
 
 #[cfg(test)]
 mod tests {
@@ -666,6 +784,9 @@ mod tests {
             "tbe",
             "rnorning",
             "tHe",
+            "extre,,",
+            "faileq",
+            "attentjq",
             "~",
             "_",
             "|",
@@ -723,6 +844,58 @@ mod tests {
                 .map(|w| (w, 90.0)),
         );
         assert!(near_miss.suspect, "{near_miss:?}");
+        let greek = assess_line(
+            "Basil of Caesarea, St Gregory of Nazianzus, St Gregory of Nyssa. The"
+                .split(' ')
+                .map(|w| (w, 92.0)),
+        );
+        assert!(!greek.suspect, "{greek:?}");
+        let russian = assess_line(
+            "Paul Evdokimov.\u{201d} The former sets forth briefly the history of Christian"
+                .split(' ')
+                .map(|w| {
+                    (
+                        w,
+                        if w.starts_with("Evdokimov") {
+                            70.0
+                        } else {
+                            94.0
+                        },
+                    )
+                }),
+        );
+        assert!(!russian.suspect, "{russian:?}");
+        let footnote = assess_line(
+            "the proper use of wealth, 1 the correct attitude to popular"
+                .split(' ')
+                .map(|w| (w, 92.0)),
+        );
+        assert!(!footnote.suspect, "{footnote:?}");
+        let attached = assess_line("use of wealth,1 the correct".split(' ').map(|w| (w, 92.0)));
+        assert!(!attached.suspect, "{attached:?}");
+        let numbering = assess_line(
+            "Homily 19 on 1 Corinthians 7 deals with the role, chapter 7, shows"
+                .split(' ')
+                .map(|w| (w, 93.0)),
+        );
+        assert!(!numbering.suspect, "{numbering:?}");
+        for garbage in [
+            "and Eypvesias became 5",
+            "based on the Jewigp, ag",
+            "divorce except in the MOSt extre,,",
+            "was recognized as a SIgn of",
+            "wedding crowns.\u{201d} The rite of cro oy",
+            "AUS VTEC The dy,",
+        ] {
+            let line = assess_line(garbage.split(' ').map(|w| {
+                let confidence = match w {
+                    "Eypvesias" | "Jewigp," | "SIgn" => 0.0,
+                    _ => 90.0,
+                };
+                (w, confidence)
+            }));
+            assert!(line.suspect, "{garbage}: {line:?}");
+        }
         let unconfident = assess_line("the boats lay still".split(' ').map(|w| (w, 30.0)));
         assert!(unconfident.suspect, "{unconfident:?}");
         assert!(assess_line(std::iter::empty()).suspect);
