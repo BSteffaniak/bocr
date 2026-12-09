@@ -221,6 +221,7 @@ dependencies = [
  "bocr_ocr_models",
  "bocr_vision_models",
  "log",
+ "serde_json",
  "thiserror",
 ]
 

@@ -38,6 +38,8 @@ data class OverlayState(
     val regions: List<RegionFeedbackFfi> = emptyList(),
     val isSpread: Boolean = false,
     val steady: Boolean = false,
+    /** Automatic capture paused while earlier photos are read. */
+    val backlogged: Boolean = false,
 )
 
 enum class ChipTone { Good, Info, Warning, Error }
@@ -276,7 +278,7 @@ class ScanViewModel(
             return null
         }
         val (uprightWidth, uprightHeight) = OverlayMapping.uprightSize(width, height, rotation)
-        _overlay.value = OverlayState(uprightWidth, uprightHeight, feedback.regions, feedback.isSpread, feedback.steady)
+        _overlay.value = OverlayState(uprightWidth, uprightHeight, feedback.regions, feedback.isSpread, feedback.steady, feedback.backlogged)
         val pending = feedback.pendingOcr.toInt()
         if (pending != state.value.pendingOcr) _state.update { it.copy(pendingOcr = pending) }
         return feedback

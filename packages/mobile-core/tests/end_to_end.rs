@@ -410,3 +410,60 @@ fn partial_shots_are_stitched_into_whole_pages() {
     assert!(recall >= 0.9, "recall {recall:.3}");
     assert!(in_order);
 }
+
+#[test]
+#[ignore = "slow: real OCR of a synthetic book"]
+fn shots_read_by_an_older_pipeline_are_reread_after_a_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = open_app(dir.path());
+    let book = app.create_book("Reread", None).expect("book");
+    scan(&app, book.id, &[photograph(&[render_page(3)])]);
+    let derived = app.derived(book.id).expect("derived");
+    let (id, stored) = derived
+        .observations
+        .iter()
+        .next()
+        .map(|(id, stored)| (*id, stored.clone()))
+        .expect("observation");
+    let good = stored.reading.clone().expect("reading");
+    assert_eq!(good.pipeline_version, bocr_mobile_core::PIPELINE_VERSION);
+
+    // Pretend an older pipeline read it badly.
+    let mut old = good.clone();
+    old.pipeline_version = 0;
+    for line in &mut old.ocr.lines {
+        for word in &mut line.words {
+            word.text = "garbled".into();
+        }
+    }
+    // Written through a second handle on the same storage.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let library = bocr_library::Library::open(dir.path())
+            .await
+            .expect("library");
+        library
+            .set_reading(id, &old)
+            .await
+            .expect("store old reading");
+    });
+    app.reload(book.id);
+    assert!(
+        app.book_text(book.id)
+            .expect("text")
+            .sentences()
+            .any(|s| s.text.contains("garbled"))
+    );
+
+    // Any session finishing re-reads it from its stored image.
+    scan(&app, book.id, &[]);
+    let derived = app.derived(book.id).expect("derived");
+    let reread = derived.observations[&id].reading.clone().expect("reading");
+    assert_eq!(reread.pipeline_version, bocr_mobile_core::PIPELINE_VERSION);
+    let text = app.book_text(book.id).expect("text");
+    assert!(!text.sentences().any(|s| s.text.contains("garbled")));
+    assert!(text.sentences().count() > 10);
+}

@@ -168,6 +168,8 @@ pub struct FrameFeedbackFfi {
     pub is_spread: bool,
     /// Whether the camera is steady.
     pub steady: bool,
+    /// Automatic capture is paused until reading earlier photos catches up.
+    pub backlogged: bool,
 }
 
 /// Page quality grade.

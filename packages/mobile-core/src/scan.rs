@@ -43,6 +43,8 @@ pub struct FrameFeedback {
     pub is_spread: bool,
     /// Whether the camera is steady.
     pub steady: bool,
+    /// Automatic capture is paused until reading catches up.
+    pub backlogged: bool,
 }
 
 struct VisionProcessor;
@@ -117,6 +119,80 @@ impl SessionState {
             recorder.event(&event);
         }
         self.events.push(event);
+    }
+
+    /// Re-reads this book's shots that an older pipeline read, from their
+    /// stored page images, so their text stops competing with newer shots.
+    /// Runs after the session's own OCR, one page at a time, so it never
+    /// slows live scanning. Shots without a stored image keep their old
+    /// reading (newer shots of the same page outrank it).
+    fn reread_stale(&self) {
+        let Ok(ocr) = self.shared.ocr() else {
+            return;
+        };
+        let snapshot = match self
+            .shared
+            .block_on(self.shared.library.snapshot(self.book_id))
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                log::warn!("scan.reread_snapshot_failed {error}");
+                return;
+            }
+        };
+        let mut reread = 0_usize;
+        for stored in &snapshot.observations {
+            let Some(old) = &stored.reading else {
+                continue;
+            };
+            let Some(path) = stored.image_path.as_deref() else {
+                continue;
+            };
+            if old.pipeline_version >= PIPELINE_VERSION {
+                continue;
+            }
+            let image = match std::fs::read(path)
+                .map_err(|error| error.to_string())
+                .and_then(|jpeg| bocr_vision::decode_image(&jpeg).map_err(|e| e.to_string()))
+            {
+                Ok(image) => image,
+                Err(error) => {
+                    log::warn!("scan.reread_image_failed observation={} {error}", stored.id);
+                    continue;
+                }
+            };
+            // The stored image is the rectified page; OCR measures the text
+            // size itself, so the page-height estimate is only a fallback.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ppi = (f64::from(image.height) / 6.9).round() as u32;
+            match ocr.full_read_with(
+                &image,
+                ppi,
+                &stored.metrics,
+                &bocr_ocr::ReadOptions::default(),
+            ) {
+                Ok(mut reading) => {
+                    reading.pipeline_version = PIPELINE_VERSION;
+                    match self
+                        .shared
+                        .block_on(self.shared.library.set_reading(stored.id, &reading))
+                    {
+                        Ok(()) => reread += 1,
+                        Err(error) => {
+                            log::warn!(
+                                "scan.reread_store_failed observation={} {error}",
+                                stored.id
+                            );
+                        }
+                    }
+                }
+                Err(error) => log::warn!("scan.reread_failed observation={} {error}", stored.id),
+            }
+        }
+        if reread > 0 {
+            log::info!("scan.reread book={} observations={reread}", self.book_id);
+            self.shared.invalidate(self.book_id);
+        }
     }
 
     /// Writes the session's diagnostics outcome (after all OCR is done).
@@ -452,12 +528,15 @@ impl ScanSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .analyze(&frame, timestamp_ms);
-        let decision = self
-            .state
-            .controller
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .on_frame(&analysis);
+        let decision = {
+            let mut controller = self
+                .state
+                .controller
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            controller.set_backlog(self.pipeline.pending());
+            controller.on_frame(&analysis)
+        };
         if let Some(recorder) = &self.state.recorder {
             recorder.frame(&analysis, &decision);
             if let Some(request) = &decision.capture {
@@ -496,6 +575,7 @@ impl ScanSession {
             pending_ocr: u32::try_from(self.pipeline.pending()).unwrap_or(u32::MAX),
             is_spread: decision.is_spread,
             steady: decision.steady,
+            backlogged: decision.backlogged,
         })
     }
 
@@ -663,6 +743,7 @@ impl ScanSession {
             .spawn(move || {
                 pipeline.close_and_wait();
                 waiting.complete_diagnostics();
+                waiting.reread_stale();
             });
         match spawned {
             Ok(handle) => *finisher = Some(handle),
@@ -700,7 +781,7 @@ impl ScanSession {
 /// Bump it whenever vision or OCR changes what a reading contains: shots read
 /// by an older version are re-read from their stored images, or outranked by
 /// newer shots of the same page.
-pub const PIPELINE_VERSION: u32 = 1;
+pub const PIPELINE_VERSION: u32 = 2;
 
 /// Width at which a still is compared with the preview that triggered it.
 const CHECK_WIDTH: u32 = 480;

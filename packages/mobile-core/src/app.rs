@@ -327,11 +327,17 @@ impl App {
         ScanSession::start(self.shared.clone(), book_id)
     }
 
-    /// Solved state of a book.
+    /// Drops a book's cached solved state, after its library data changed
+    /// outside this `App` (another process or handle on the same storage).
+    pub fn reload(&self, book_id: BookId) {
+        self.shared.invalidate(book_id);
+    }
+
+    /// Solved state of a book (cached until the next write).
     ///
     /// # Errors
     ///
-    /// * the book does not exist or storage fails
+    /// * storage fails
     pub fn derived(&self, book_id: BookId) -> Result<Arc<Derived>> {
         self.shared.derived(book_id)
     }

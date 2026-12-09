@@ -103,6 +103,7 @@ pub fn frame_feedback(feedback: FrameFeedback) -> FrameFeedbackFfi {
         pending_ocr: feedback.pending_ocr,
         is_spread: feedback.is_spread,
         steady: feedback.steady,
+        backlogged: feedback.backlogged,
     }
 }
 

@@ -37,6 +37,28 @@ pub struct Replay {
 /// * the recorded session cannot be read, the library cannot be opened, or OCR
 ///   cannot start
 pub fn replay(recorded: &Path, out: &Path, config: AppConfig) -> Result<Replay> {
+    replay_with(recorded, out, config, false)
+}
+
+/// Width of the phone's live analysis frames (Pixel 7a: 360x640), at which
+/// [`replay_with`] re-detects pages.
+const LIVE_ANALYSIS_WIDTH: u32 = 360;
+
+/// [`replay`], optionally with page regions chosen anew by the live analyzer.
+///
+/// With `redetect`, each still's regions come from the current live analyzer
+/// (on the still downscaled to the phone's analysis size) instead of those
+/// recorded with it: what the app would capture now.
+///
+/// # Errors
+///
+/// * as [`replay`]
+pub fn replay_with(
+    recorded: &Path,
+    out: &Path,
+    config: AppConfig,
+    redetect: bool,
+) -> Result<Replay> {
     let mut stills: Vec<(u64, PathBuf)> = std::fs::read_dir(recorded)?
         .filter_map(std::result::Result::ok)
         .filter_map(|entry| {
@@ -73,15 +95,26 @@ pub fn replay(recorded: &Path, out: &Path, config: AppConfig) -> Result<Replay> 
         let request = recorded.join(format!("request-{trigger}.json"));
         // Stills without a recorded request (e.g. manual captures in old
         // recordings) are detected on the still itself.
-        let regions = match std::fs::read(&request) {
-            Ok(json) => {
-                serde_json::from_slice::<RequestRecord>(&json)
-                    .map_err(|error| {
-                        CoreError::InvalidArgument(format!("{}: {error}", request.display()))
-                    })?
-                    .regions
+        let regions = if redetect {
+            let still = bocr_vision::decode_image(&jpeg)?;
+            let small = bocr_vision::downscale(&still, LIVE_ANALYSIS_WIDTH);
+            bocr_vision::FrameAnalyzer::default()
+                .analyze(&small, 0)
+                .regions
+                .into_iter()
+                .map(|region| (region.side, region.quad))
+                .collect()
+        } else {
+            match std::fs::read(&request) {
+                Ok(json) => {
+                    serde_json::from_slice::<RequestRecord>(&json)
+                        .map_err(|error| {
+                            CoreError::InvalidArgument(format!("{}: {error}", request.display()))
+                        })?
+                        .regions
+                }
+                Err(_) => Vec::new(),
             }
-            Err(_) => Vec::new(),
         };
         let started = now_ms();
         loop {

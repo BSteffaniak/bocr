@@ -31,6 +31,10 @@ struct Cli {
     /// Directory with traineddata files (default: embedded `eng`).
     #[arg(long, global = true)]
     tessdata: Option<PathBuf>,
+    /// Traineddata name to read with, e.g. `eng_fast` as the app does (needs
+    /// `--tessdata` with that file).
+    #[arg(long, global = true, default_value = "eng")]
+    language: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -81,6 +85,10 @@ enum Command {
         /// against the replayed page with that label (word error rate).
         #[arg(long)]
         truth: Option<PathBuf>,
+        /// Choose page regions with the current live analyzer instead of the
+        /// recorded ones (what the app would capture now).
+        #[arg(long)]
+        redetect: bool,
     },
     /// Exports a book.
     Export {
@@ -112,15 +120,23 @@ fn run(cli: Cli) -> Result<(), CoreError> {
         session,
         out,
         truth,
+        redetect,
     } = &cli.command
     {
-        return replay(session, out.clone(), truth.as_deref(), cli.tessdata.clone());
+        return replay(
+            session,
+            out.clone(),
+            truth.as_deref(),
+            cli.tessdata.clone(),
+            &cli.language,
+            *redetect,
+        );
     }
     let app = App::open(AppConfig {
         storage_dir: cli.library,
         tessdata_dir: cli.tessdata,
-        fast_language: "eng".to_string(),
-        best_language: "eng".to_string(),
+        fast_language: cli.language.clone(),
+        best_language: cli.language.clone(),
         ocr_workers: None,
     })?;
     match cli.command {
@@ -289,6 +305,8 @@ fn replay(
     out: Option<PathBuf>,
     truth: Option<&std::path::Path>,
     tessdata: Option<PathBuf>,
+    language: &str,
+    redetect: bool,
 ) -> Result<(), CoreError> {
     let out = out.unwrap_or_else(|| {
         let name = session.file_name().map_or_else(
@@ -300,16 +318,17 @@ fn replay(
     if out.exists() {
         std::fs::remove_dir_all(&out)?;
     }
-    let result = bocr_mobile_core::replay::replay(
+    let result = bocr_mobile_core::replay::replay_with(
         session,
         &out,
         AppConfig {
             storage_dir: out.join("library"),
             tessdata_dir: tessdata,
-            fast_language: "eng".to_string(),
-            best_language: "eng".to_string(),
+            fast_language: language.to_string(),
+            best_language: language.to_string(),
             ocr_workers: None,
         },
+        redetect,
     )?;
     println!(
         "replayed {} stills -> {}",

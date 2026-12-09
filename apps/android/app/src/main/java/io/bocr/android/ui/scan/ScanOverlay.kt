@@ -57,6 +57,8 @@ fun guidance(overlay: OverlayState): ScanChip? {
     val tip = regions.firstNotNullOfOrNull { it.tip }
     fun line(text: String, tone: ChipTone) = ScanChip(0, text, tone)
     return when {
+        overlay.backlogged && regions.none { it.state == RegionStateFfi.ACCEPTED || it.state == RegionStateFfi.PARTIAL } ->
+            line("Reading the last photos — hold on a moment", ChipTone.Info)
         regions.any { it.state == RegionStateFfi.PROCESSING } ->
             line("Got the photo — reading it. You can turn the page.", ChipTone.Good)
         regions.all { it.state == RegionStateFfi.ACCEPTED } ->

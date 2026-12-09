@@ -476,6 +476,7 @@ impl ScanSession {
                     pending_ocr: 0,
                     is_spread: false,
                     steady: false,
+                    backlogged: false,
                 }
             }
         }

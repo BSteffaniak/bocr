@@ -71,6 +71,25 @@ pub struct CaptureConfig {
     /// change (summed, as for `moved_change`) at which the view counts as new:
     /// a hand moved off the unread part.
     pub partial_moved_change: f32,
+    /// Pages waiting for full OCR at which no automatic still is taken (the
+    /// user is told reading is catching up) instead of piling up stills.
+    pub max_backlog: usize,
+    /// A burst of scene change (frames of change, merged across pauses
+    /// shorter than `burst_gap_ms`) summing to this is a page turn. Measured
+    /// on real sessions: a hand moving sums 20-160, a page turn 390-960.
+    pub page_turn_change: f32,
+    /// A single frame changing this much is a page turn (hands peak at ~22,
+    /// turns at 65-110).
+    pub page_turn_peak: f32,
+    /// Pauses shorter than this join bursts of change.
+    pub burst_gap_ms: u64,
+    /// Camera displacement within one burst of movement, as a fraction of the
+    /// frame width, at which another page is in view. Real sessions: a hand
+    /// moving shifts the estimate by up to ~14%; panning across a spread to
+    /// the facing page moved it ~29% at once.
+    pub pan_fraction: f32,
+    /// No text in view this long means the page left the view.
+    pub no_text_ms: u64,
 }
 
 impl Default for CaptureConfig {
@@ -87,6 +106,12 @@ impl Default for CaptureConfig {
             retry_ms: 3_000,
             warmup_ms: 1_200,
             partial_moved_change: 15.0,
+            max_backlog: 3,
+            page_turn_change: 250.0,
+            page_turn_peak: 40.0,
+            burst_gap_ms: 500,
+            pan_fraction: 0.2,
+            no_text_ms: 300,
             max_retries: 2,
             still_timeout_ms: 8_000,
             max_pending_stills: 2,
@@ -161,6 +186,8 @@ pub struct FrameDecision {
     pub is_spread: bool,
     /// Whether the view is steady (motion below the steady threshold).
     pub steady: bool,
+    /// Automatic capture is paused until reading catches up.
+    pub backlogged: bool,
 }
 
 /// Outcome of one page of a still.
@@ -217,6 +244,22 @@ pub struct CaptureController {
     manual_request: bool,
     /// Timestamp of the first frame (camera warm-up).
     first_frame_ms: Option<u64>,
+    /// The page in view changes epoch on a page turn or a pan away (not on a
+    /// hand moving); results are shown for as long as their epoch lasts.
+    epoch: u64,
+    /// Net displacement of the current burst of movement.
+    epoch_displacement: (f32, f32),
+    /// Summed scene change of the current burst, and when it last changed.
+    burst_change: f32,
+    burst_last_ms: u64,
+    /// Since when no text has been in view.
+    no_text_since: Option<u64>,
+    /// Epoch each still was taken in (recent ones).
+    trigger_epochs: BTreeMap<u64, u64>,
+    /// Results to show: per side, for the current epoch.
+    shown: BTreeMap<PageSide, PageResult>,
+    /// Pages waiting for full OCR (see [`Self::set_backlog`]).
+    backlog: usize,
 }
 
 /// Hamming distance between two 64-bit fingerprints.
@@ -278,6 +321,14 @@ impl CaptureController {
             pending: BTreeMap::new(),
             manual_request: false,
             first_frame_ms: None,
+            epoch: 0,
+            epoch_displacement: (0.0, 0.0),
+            burst_change: 0.0,
+            burst_last_ms: 0,
+            no_text_since: None,
+            trigger_epochs: BTreeMap::new(),
+            shown: BTreeMap::new(),
+            backlog: 0,
         }
     }
 
@@ -301,6 +352,19 @@ impl CaptureController {
             .get(&trigger_id)
             .and_then(|(_, regions)| regions.iter().find(|(s, _)| *s == side))
             .map(|(_, fingerprint)| *fingerprint);
+        // Shown while the page it was taken of is still in view, even when
+        // the result arrives long after the still.
+        if self.trigger_epochs.get(&trigger_id) == Some(&self.epoch) {
+            self.shown.insert(
+                side,
+                PageResult {
+                    label: outcome.label.clone(),
+                    complete: outcome.complete,
+                    missing: outcome.missing.clone(),
+                    where_missing: outcome.where_missing.clone(),
+                },
+            );
+        }
         if let Some(last) = self.last.as_mut().filter(|l| l.trigger_id == trigger_id) {
             last.results.insert(
                 side,
@@ -331,6 +395,12 @@ impl CaptureController {
     /// Marks a still as fully handled (processed, failed or abandoned).
     pub fn still_done(&mut self, trigger_id: u64) {
         self.pending.remove(&trigger_id);
+    }
+
+    /// Sets how many pages are waiting for full OCR; at
+    /// [`CaptureConfig::max_backlog`] automatic capture pauses.
+    pub const fn set_backlog(&mut self, pages: usize) {
+        self.backlog = pages;
     }
 
     /// Requests a capture with the next frame regardless of stability.
@@ -379,9 +449,12 @@ impl CaptureController {
         let now = analysis.timestamp_ms;
         self.displacement.0 += analysis.shift_x;
         self.displacement.1 += analysis.shift_y;
+        self.epoch_displacement.0 += analysis.shift_x;
+        self.epoch_displacement.1 += analysis.shift_y;
         if analysis.change > self.config.steady_change {
             self.changed += analysis.change;
         }
+        self.track_page(analysis);
         let steady = analysis.shift() <= self.config.steady_shift_px
             && analysis.change <= self.config.steady_change;
         if steady {
@@ -412,6 +485,51 @@ impl CaptureController {
         (steady, steady_for, sharp)
     }
 
+    /// Starts a new epoch when another page comes into view: a page turn (a
+    /// big burst of scene change, or one frame changing a lot), a pan away,
+    /// or no text in view for a while. A hand moving over the page does none
+    /// of these, so results stay shown while it moves.
+    fn track_page(&mut self, analysis: &FrameAnalysis) {
+        let now = analysis.timestamp_ms;
+        let mut turned = analysis.change >= self.config.page_turn_peak;
+        let moving = analysis.change > self.config.steady_change
+            || analysis.shift() > self.config.steady_shift_px;
+        if moving {
+            if now.saturating_sub(self.burst_last_ms) > self.config.burst_gap_ms {
+                self.burst_change = 0.0;
+                self.epoch_displacement = (0.0, 0.0);
+            }
+            self.burst_last_ms = now;
+            if analysis.change > self.config.steady_change {
+                self.burst_change += analysis.change;
+            }
+            turned |= self.burst_change >= self.config.page_turn_change;
+        }
+        // Displacement of this burst (slow drift between bursts is ignored).
+        #[allow(clippy::cast_precision_loss)] // frame widths are small
+        let pan = self.config.pan_fraction * analysis.width as f32;
+        let panned = moving && self.epoch_displacement.0.hypot(self.epoch_displacement.1) >= pan;
+        let has_text = analysis
+            .regions
+            .iter()
+            .any(|region| region.metrics.text_density >= self.config.min_text_density);
+        let gone = if has_text {
+            self.no_text_since = None;
+            false
+        } else {
+            now.saturating_sub(*self.no_text_since.get_or_insert(now)) >= self.config.no_text_ms
+        };
+        if turned || panned || gone {
+            if !self.shown.is_empty() {
+                log::debug!("capture.page_left turned={turned} panned={panned} gone={gone}");
+            }
+            self.epoch += 1;
+            self.epoch_displacement = (0.0, 0.0);
+            self.burst_change = 0.0;
+            self.shown.clear();
+        }
+    }
+
     /// Whether the last still of this (unmoved) view should be re-shot.
     fn retry_due(&self, now: u64) -> bool {
         self.last.as_ref().is_some_and(|last| {
@@ -425,11 +543,10 @@ impl CaptureController {
 
     /// The captured result to show for a region of the unmoved last view.
     fn result_for(&self, side: PageSide) -> Option<&PageResult> {
-        let last = self.last.as_ref()?;
-        last.results.get(&side).or_else(|| {
+        self.shown.get(&side).or_else(|| {
             // Detection flickered (spread vs single): one result stands for all.
-            (last.results.len() == 1)
-                .then(|| last.results.values().next())
+            (self.shown.len() == 1)
+                .then(|| self.shown.values().next())
                 .flatten()
         })
     }
@@ -457,7 +574,9 @@ impl CaptureController {
             .any(|region| region.metrics.text_density >= self.config.min_text_density);
         let settled = steady && steady_for >= self.config.settle_ms && !blocked && has_text;
         let retry = !moved && self.retry_due(now);
-        let wants_capture = settled && sharp && warmed_up && (moved || retry) && !pending_view;
+        let backlogged = self.backlog >= self.config.max_backlog;
+        let wants_capture =
+            settled && sharp && warmed_up && !backlogged && (moved || retry) && !pending_view;
 
         let mut regions: Vec<RegionFeedback> = analysis
             .regions
@@ -465,7 +584,7 @@ impl CaptureController {
             .map(|region| {
                 let state = if pending_view {
                     RegionState::Processing
-                } else if let Some(result) = self.result_for(region.side).filter(|_| !moved) {
+                } else if let Some(result) = self.result_for(region.side) {
                     if result.complete {
                         RegionState::Accepted {
                             label: result.label.clone(),
@@ -488,7 +607,7 @@ impl CaptureController {
                 };
                 let unread = self
                     .result_for(region.side)
-                    .filter(|result| !moved && !result.complete);
+                    .filter(|result| !result.complete);
                 RegionFeedback {
                     side: region.side,
                     quad: region.quad,
@@ -524,6 +643,7 @@ impl CaptureController {
             capture,
             is_spread: analysis.is_spread,
             steady,
+            backlogged,
         }
     }
 
@@ -561,6 +681,10 @@ impl CaptureController {
         });
         self.displacement = (0.0, 0.0);
         self.changed = 0.0;
+        self.trigger_epochs.insert(trigger_id, self.epoch);
+        while self.trigger_epochs.len() > 64 {
+            self.trigger_epochs.pop_first();
+        }
         log::debug!("capture.trigger id={trigger_id} manual={manual} retry={retries}");
         CaptureRequest {
             trigger_id,
@@ -574,6 +698,7 @@ impl CaptureController {
 mod tests {
     use super::*;
     use bocr_vision_models::FrameMetrics;
+    use std::collections::BTreeSet;
 
     fn region(side: PageSide, fingerprint: u64, hints: Vec<CaptureHint>) -> RegionAnalysis {
         RegionAnalysis {
@@ -1035,5 +1160,119 @@ mod tests {
         let corners = region.missing[0].corners;
         assert!((corners[0].x - 0.2).abs() < 1e-5 && (corners[1].x - 0.5).abs() < 1e-5);
         assert!((corners[2].y - 0.9).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_late_result_shows_on_its_page_even_after_the_hand_moved() {
+        let mut controller = CaptureController::new(config());
+        let mut trigger = None;
+        for t in (0..700).step_by(66) {
+            if let Some(request) = controller.on_frame(&single(t, 1)).capture {
+                trigger = Some(request.trigger_id);
+                controller.still_done(request.trigger_id);
+            }
+        }
+        let trigger = trigger.expect("capture");
+        // The hand moves over the page while OCR is still reading.
+        for t in (700..1_000).step_by(66) {
+            let mut analysis = single(t, 1);
+            analysis.change = 14.0;
+            controller.on_frame(&analysis);
+        }
+        // The result arrives late: still shown, the page has not changed.
+        controller.region_done(trigger, PageSide::Single, outcome(Some("7"), true));
+        let decision = controller.on_frame(&single(1_100, 1));
+        assert_eq!(
+            decision.regions[0].state,
+            RegionState::Accepted {
+                label: Some("7".into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_page_turn_clears_the_shown_result() {
+        let mut controller = CaptureController::new(config());
+        run(&mut controller, 0, 700, |t| single(t, 1), true);
+        assert!(matches!(
+            controller.on_frame(&single(700, 1)).regions[0].state,
+            RegionState::Accepted { .. }
+        ));
+        // Turning the page: big scene change (real turns peak at 65-110).
+        for t in (766..1_100).step_by(66) {
+            let mut analysis = single(t, 2);
+            analysis.change = 60.0;
+            controller.on_frame(&analysis);
+        }
+        let decision = controller.on_frame(&single(1_166, 2));
+        assert!(!matches!(
+            decision.regions[0].state,
+            RegionState::Accepted { .. } | RegionState::Partial { .. }
+        ));
+    }
+
+    #[test]
+    fn capture_pauses_while_reading_is_behind() {
+        let mut controller = CaptureController::new(config());
+        controller.set_backlog(3);
+        let mut backlogged = false;
+        for t in (0..1_500).step_by(66) {
+            let decision = controller.on_frame(&single(t, 1));
+            assert!(decision.capture.is_none());
+            backlogged |= decision.backlogged;
+        }
+        assert!(backlogged);
+        controller.set_backlog(1);
+        assert_eq!(
+            run(&mut controller, 1_500, 2_200, |t| single(t, 1), true).len(),
+            1
+        );
+    }
+
+    /// On the user's recorded session 3, replays the live frames: shots of the
+    /// same page must fall in one epoch (its result stays shown while the hand
+    /// moves) and different pages in different epochs.
+    #[test]
+    #[ignore = "needs local recorded fixtures"]
+    fn recorded_session_pages_keep_their_epoch() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/recorded/marriage-family-life/session-3/frames.jsonl");
+        let Ok(frames) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let mut controller = CaptureController::new(CaptureConfig::default());
+        let mut epoch_of = BTreeMap::new();
+        for line in frames.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).expect("frame");
+            let analysis: FrameAnalysis =
+                serde_json::from_value(record["analysis"].clone()).expect("analysis");
+            controller.on_frame(&analysis);
+            if let Some(trigger) = record["capture"].as_u64() {
+                epoch_of.insert(trigger, controller.epoch);
+            }
+        }
+        // Page of each recorded capture (from the session's pages.json).
+        let pages: [(&str, &[u64]); 4] = [
+            ("5", &[2, 3, 4, 5, 6]),
+            ("6", &[7, 8, 9, 10]),
+            ("7", &[11, 12]),
+            ("8", &[15, 16]),
+        ];
+        let mut epochs = Vec::new();
+        for (label, triggers) in pages {
+            let mine: BTreeSet<u64> = triggers.iter().map(|t| epoch_of[t]).collect();
+            assert_eq!(
+                mine.len(),
+                1,
+                "p. {label} spans epochs {mine:?}: {epoch_of:?}"
+            );
+            epochs.push(*mine.first().expect("epoch"));
+        }
+        let distinct: BTreeSet<u64> = epochs.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            epochs.len(),
+            "pages share an epoch: {epoch_of:?}"
+        );
     }
 }

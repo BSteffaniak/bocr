@@ -11,8 +11,14 @@ import java.io.IOException
  */
 object Tessdata {
     const val FAST_LANGUAGE = "eng_fast"
-    const val BEST_LANGUAGE = "eng"
-    private val FILES = listOf("$BEST_LANGUAGE.traineddata", "$FAST_LANGUAGE.traineddata")
+
+    /**
+     * Full pages are read with the fast (int8) model too: on real phone photos it was 2.2x
+     * faster than `eng` (tessdata_best) with the same word error rate on the truth pages, and
+     * reading speed is what keeps scanning feedback live.
+     */
+    const val BEST_LANGUAGE = "eng_fast"
+    private val FILES = setOf("$BEST_LANGUAGE.traineddata", "$FAST_LANGUAGE.traineddata")
     private const val TAG = "BocrTessdata"
 
     /**
@@ -22,6 +28,11 @@ object Tessdata {
     fun install(context: Context): File? {
         val dir = File(context.filesDir, "tessdata")
         dir.mkdirs()
+        // Models earlier versions shipped (eng.traineddata, 15 MB) are no longer used.
+        dir.listFiles { file -> file.name.endsWith(".traineddata") && file.name !in FILES }
+            ?.forEach { stale ->
+                if (stale.delete()) Log.i(TAG, "tessdata.removed name=${stale.name}")
+            }
         var installed = 0
         for (name in FILES) {
             val asset = "tessdata/$name"

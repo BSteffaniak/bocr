@@ -16,6 +16,9 @@ bocr_vision_models = { workspace = true }
 log                = { workspace = true }
 thiserror          = { workspace = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [features]
 default          = []
 fail-on-warnings = ["bocr_ocr_models/fail-on-warnings", "bocr_vision_models/fail-on-warnings"]

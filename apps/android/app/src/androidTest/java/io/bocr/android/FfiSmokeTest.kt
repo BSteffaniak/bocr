@@ -7,6 +7,7 @@ import io.bocr.android.data.BocrRepository
 import io.bocr.android.data.Tessdata
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -65,14 +66,16 @@ class FfiSmokeTest {
     fun tessdataIsInstalledFromAssets() {
         val dir = Tessdata.install(context)
         assertNotNull("the APK ships no traineddata", dir)
-        for (name in listOf("eng.traineddata", "eng_fast.traineddata")) {
+        for (name in listOf("eng_fast.traineddata")) {
             val file = File(dir, name)
             val assetLength = context.assets.openFd("tessdata/$name").use { it.length }
             assertEquals(name, assetLength, file.length())
         }
         // A second install copies nothing and keeps the files.
-        val before = File(dir, "eng.traineddata").lastModified()
+        val before = File(dir, "eng_fast.traineddata").lastModified()
         Tessdata.install(context)
-        assertEquals(before, File(dir, "eng.traineddata").lastModified())
+        assertEquals(before, File(dir, "eng_fast.traineddata").lastModified())
+        // The full-page model earlier versions shipped is removed, not kept around.
+        assertFalse(File(dir, "eng.traineddata").exists())
     }
 }
