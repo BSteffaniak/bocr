@@ -43,6 +43,8 @@ pub fn line(words: Vec<OcrWord>) -> OcrLine {
         paragraph: 0,
         block: 0,
         layout_suspect: false,
+        cut_end: false,
+        cut_start: false,
     }
 }
 

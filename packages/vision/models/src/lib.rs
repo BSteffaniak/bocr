@@ -324,6 +324,23 @@ pub struct ProcessedPage {
     pub estimated_ppi: u32,
     /// Quality measurements of the still region.
     pub metrics: FrameMetrics,
+    /// Areas of the page hidden by something in front of it (a hand, fingers), in pixels of
+    /// `gray` / `ocr_input`. Text there was not seen: it is missing from this shot, not wrong.
+    #[serde(default)]
+    pub occluded: Vec<PixelRect>,
+}
+
+/// An axis-aligned rectangle in pixels of an image (`right`/`bottom` exclusive).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PixelRect {
+    /// Left edge.
+    pub left: u32,
+    /// Top edge.
+    pub top: u32,
+    /// Right edge (exclusive).
+    pub right: u32,
+    /// Bottom edge (exclusive).
+    pub bottom: u32,
 }
 
 #[cfg(test)]

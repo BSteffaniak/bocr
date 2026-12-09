@@ -1019,6 +1019,8 @@ mod tests {
             paragraph: 0,
             block: 0,
             layout_suspect: false,
+            cut_end: false,
+            cut_start: false,
         }
     }
 
@@ -1034,6 +1036,8 @@ mod tests {
             body: lines.iter().map(|(text, conf)| line(text, *conf)).collect(),
             quality_score: quality,
             grade: QualityGrade::Good,
+            occluded: Vec::new(),
+            page_size: (0, 0),
         }
     }
 

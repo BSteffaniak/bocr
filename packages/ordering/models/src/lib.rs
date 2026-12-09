@@ -12,7 +12,7 @@
 //! User overrides always target observation ids, never cluster keys, so they
 //! survive re-clustering.
 
-use bocr_ocr_models::{OcrLine, PageLabel, PrintedPageNumber, QualityGrade};
+use bocr_ocr_models::{BBox, OcrLine, PageLabel, PrintedPageNumber, QualityGrade};
 use serde::{Deserialize, Serialize};
 
 /// Identifier of a stored observation (database row id).
@@ -56,6 +56,14 @@ pub struct Observation {
     pub quality_score: f32,
     /// Quality grade.
     pub grade: QualityGrade,
+    /// Areas of the page this shot did not see (hand, fingers), in pixels of the page
+    /// image the body line boxes refer to.
+    #[serde(default)]
+    pub occluded: Vec<BBox>,
+    /// Size (width, height) of the page image the line boxes and `occluded` refer to
+    /// (`(0, 0)`: unknown).
+    #[serde(default)]
+    pub page_size: (u32, u32),
 }
 
 impl Observation {

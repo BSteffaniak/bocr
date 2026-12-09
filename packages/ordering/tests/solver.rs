@@ -95,6 +95,8 @@ fn line(text: &str, confidence: f32) -> OcrLine {
         paragraph: 0,
         block: 0,
         layout_suspect: false,
+        cut_end: false,
+        cut_start: false,
     }
 }
 
@@ -120,6 +122,8 @@ fn manual(id: i64, side: SpreadSide, still: i64, label: Option<u32>, text: &str)
         body: text.lines().map(|l| line(l, 90.0)).collect(),
         quality_score: 0.9,
         grade: QualityGrade::Good,
+        occluded: Vec::new(),
+        page_size: (0, 0),
     }
 }
 

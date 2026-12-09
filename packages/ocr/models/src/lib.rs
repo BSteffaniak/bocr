@@ -77,6 +77,13 @@ pub struct OcrLine {
     /// recomputed from the words).
     #[serde(default)]
     pub layout_suspect: bool,
+    /// The line's text continues before its first word into an area this shot did not see
+    /// (a hand, the frame or crop edge): the start of the line is missing, not absent.
+    #[serde(default)]
+    pub cut_start: bool,
+    /// The line's text continues after its last word into an area this shot did not see.
+    #[serde(default)]
+    pub cut_end: bool,
 }
 
 impl OcrLine {
@@ -304,6 +311,10 @@ pub struct PageReading {
     pub printed_number: Option<PrintedPageNumber>,
     /// Quality assessment.
     pub quality: PageQuality,
+    /// Areas of the page this shot did not see (hand, fingers), in pixels of `ocr`'s image;
+    /// words there were dropped rather than misread.
+    #[serde(default)]
+    pub occluded: Vec<BBox>,
 }
 
 impl PageReading {

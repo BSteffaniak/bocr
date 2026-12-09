@@ -429,6 +429,7 @@ pub fn interpret(mut ocr: PageOcr, metrics: &FrameMetrics) -> PageReading {
         printed_number: margins.number,
         quality,
         ocr,
+        occluded: Vec::new(),
     }
 }
 

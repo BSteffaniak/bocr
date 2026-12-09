@@ -51,6 +51,7 @@ fn reading() -> PageReading {
             word_count: 300,
             issues: vec![],
         },
+        occluded: Vec::new(),
     }
 }
 

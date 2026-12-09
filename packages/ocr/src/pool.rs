@@ -203,6 +203,8 @@ fn convert_lines(page: DetailedPage) -> Vec<OcrLine> {
                 paragraph: u32::try_from(line.paragraph).unwrap_or(u32::MAX),
                 block: u32::try_from(line.block).unwrap_or(u32::MAX),
                 layout_suspect: false,
+                cut_end: false,
+                cut_start: false,
             })
         })
         .collect()
@@ -440,7 +442,18 @@ impl OcrPool {
         options: &ReadOptions,
     ) -> Result<PageReading, OcrError> {
         let ocr = self.full_ocr_with(page, ppi, options)?;
-        Ok(interpret(ocr, metrics))
+        let mut reading = interpret(ocr, metrics);
+        reading.occluded = options
+            .occluded
+            .iter()
+            .map(|rect| bocr_ocr_models::BBox {
+                left: i32::try_from(rect.left).unwrap_or(i32::MAX),
+                top: i32::try_from(rect.top).unwrap_or(i32::MAX),
+                right: i32::try_from(rect.right).unwrap_or(i32::MAX),
+                bottom: i32::try_from(rect.bottom).unwrap_or(i32::MAX),
+            })
+            .collect();
+        Ok(reading)
     }
 
     /// Full-page OCR with default [`ReadOptions`], without interpretation.
@@ -522,6 +535,9 @@ pub struct ReadOptions {
     pub max_scale: f32,
     /// How Tesseract segments the page (default [`PageLayout::SingleColumn`]).
     pub layout: PageLayout,
+    /// Areas of the page hidden by a hand or fingers (from still processing), in pixels of
+    /// the page image; recorded on the reading (default none).
+    pub occluded: Vec<bocr_vision_models::PixelRect>,
 }
 
 /// Page segmentation for the full read.
@@ -553,6 +569,7 @@ impl Default for ReadOptions {
             target_x_height: Some(TARGET_X_HEIGHT),
             max_scale: 1.0,
             layout: PageLayout::SingleColumn,
+            occluded: Vec::new(),
         }
     }
 }
@@ -566,6 +583,7 @@ impl ReadOptions {
             target_x_height: None,
             max_scale: 1.0,
             layout: PageLayout::Auto,
+            occluded: Vec::new(),
         }
     }
 }

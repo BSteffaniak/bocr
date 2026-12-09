@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use bocr_ocr_models::{PageReading, QuickReading};
-use bocr_vision_models::{FrameMetrics, GrayImage, PageSide, ProcessedPage, Quad};
+use bocr_vision_models::{FrameMetrics, GrayImage, PageSide, PixelRect, ProcessedPage, Quad};
 
 /// Observation id assigned by the sink.
 pub type ObservationId = i64;
@@ -39,7 +39,8 @@ pub trait PageReader: Send + Sync {
     /// * OCR fails
     fn quick(&self, page: &GrayImage, ppi: u32) -> Result<QuickReading, String>;
 
-    /// Full-page OCR.
+    /// Full-page OCR. `occluded` lists areas of the page hidden by a hand or
+    /// fingers, as in [`ProcessedPage::occluded`].
     ///
     /// # Errors
     ///
@@ -49,6 +50,7 @@ pub trait PageReader: Send + Sync {
         page: &GrayImage,
         ppi: u32,
         metrics: &FrameMetrics,
+        occluded: &[PixelRect],
     ) -> Result<PageReading, String>;
 
     /// How many full reads can run concurrently.
@@ -341,6 +343,7 @@ fn full_stage(
             &job.page.ocr_input,
             job.page.estimated_ppi,
             &job.page.metrics,
+            &job.page.occluded,
         ) {
             Ok(reading) => sink.read(job.trigger_id, job.observation, &job.page, reading),
             Err(message) => {
@@ -385,6 +388,7 @@ mod tests {
                     dewarped: false,
                     estimated_ppi: 300,
                     metrics: FrameMetrics::default(),
+                    occluded: Vec::new(),
                 })
                 .collect())
         }
@@ -424,6 +428,7 @@ mod tests {
             page: &GrayImage,
             _ppi: u32,
             _metrics: &FrameMetrics,
+            _occluded: &[PixelRect],
         ) -> Result<PageReading, String> {
             drop(
                 self.opened
@@ -449,6 +454,7 @@ mod tests {
                     word_count: 300,
                     issues: Vec::new(),
                 },
+                occluded: Vec::new(),
             })
         }
 

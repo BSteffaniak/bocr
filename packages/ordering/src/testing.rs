@@ -576,6 +576,8 @@ fn ocr_line(words: Vec<(String, f32)>, confidence: f32, paragraph: u32, row: i32
         paragraph,
         block: 0,
         layout_suspect: false,
+        cut_end: false,
+        cut_start: false,
     }
 }
 
@@ -854,6 +856,8 @@ impl Simulator<'_> {
             body,
             quality_score: quality,
             grade: Self::grade(quality),
+            occluded: Vec::new(),
+            page_size: (0, 0),
         };
         let id = 1000 + i64::try_from(self.seq).unwrap_or(0) * 3;
         if misread {
@@ -1018,6 +1022,8 @@ impl Simulator<'_> {
                 body,
                 quality_score: quality,
                 grade: QualityGrade::Poor,
+                occluded: Vec::new(),
+                page_size: (0, 0),
             },
             None,
         );
@@ -1167,6 +1173,8 @@ pub fn crop_page(
         body,
         quality_score: 0.7,
         grade: QualityGrade::Acceptable,
+        occluded: Vec::new(),
+        page_size: (0, 0),
     }
 }
 

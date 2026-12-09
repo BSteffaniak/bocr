@@ -338,6 +338,8 @@ fn line(text: &str) -> OcrLine {
         paragraph: 0,
         block: 0,
         layout_suspect: false,
+        cut_end: false,
+        cut_start: false,
     }
 }
 
@@ -353,6 +355,8 @@ fn unlabeled(id: i64, lines: &[String]) -> Observation {
         body: lines.iter().map(|l| line(l)).collect(),
         quality_score: 0.8,
         grade: QualityGrade::Good,
+        occluded: Vec::new(),
+        page_size: (0, 0),
     }
 }
 

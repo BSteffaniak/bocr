@@ -15,7 +15,9 @@ use bocr_ocr::OcrPool;
 use bocr_ocr_models::{PageLabel, PageReading, QuickReading};
 use bocr_ordering_models::ObservationId;
 use bocr_vision::{AnalyzerConfig, FrameAnalyzer, ProcessConfig};
-use bocr_vision_models::{FrameMetrics, GrayImage, PageSide, ProcessedPage, Quad, Rotation};
+use bocr_vision_models::{
+    FrameMetrics, GrayImage, PageSide, PixelRect, ProcessedPage, Quad, Rotation,
+};
 
 use crate::app::{Shared, now_ms};
 use crate::diagnostics::{PageRecord, Recorder};
@@ -70,9 +72,14 @@ impl PageReader for OcrReader {
         page: &GrayImage,
         ppi: u32,
         metrics: &FrameMetrics,
+        occluded: &[PixelRect],
     ) -> std::result::Result<PageReading, String> {
+        let options = bocr_ocr::ReadOptions {
+            occluded: occluded.to_vec(),
+            ..bocr_ocr::ReadOptions::default()
+        };
         self.0
-            .full_read(page, ppi, metrics)
+            .full_read_with(page, ppi, metrics, &options)
             .map_err(|error| error.to_string())
     }
 

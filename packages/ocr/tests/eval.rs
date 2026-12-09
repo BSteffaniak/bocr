@@ -711,6 +711,8 @@ fn observation(id: i64, reading: &PageReading) -> bocr_ordering_models::Observat
         body: reading.body().cloned().collect(),
         quality_score: reading.quality.score,
         grade: reading.quality.grade,
+        occluded: Vec::new(),
+        page_size: (0, 0),
     }
 }
 

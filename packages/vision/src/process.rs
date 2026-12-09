@@ -196,6 +196,7 @@ fn process_region(
         dewarped,
         estimated_ppi,
         metrics,
+        occluded: Vec::new(),
     })
 }
 
