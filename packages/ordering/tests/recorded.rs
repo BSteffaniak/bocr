@@ -579,7 +579,14 @@ fn current_pipeline_groups_every_shot() {
                 "{sessions}"
             );
         }
-        assert!(book.unplaced.is_empty(), "{sessions}: {:?}", book.unplaced);
+        // Only stray shots with no readable text are set aside: session 1's
+        // shot 9 is a motion-blurred photo of the desk (no lines at all).
+        let expected: &[i64] = if sessions.contains("session-1") {
+            &[9]
+        } else {
+            &[]
+        };
+        assert_eq!(book.unplaced, expected, "{sessions}");
         for (number, shot) in [(5, 1), (6, pages[1][1]), (7, pages[2][0])] {
             if let (Some(truth), Some(page)) = (truth(&dir, number), book.page_of(shot)) {
                 println!("  page {number} WER {:.4}", wer(&truth, &page.text()));

@@ -1146,8 +1146,8 @@ fn unreadable_shots_make_no_page() {
     );
     assert!(labeled.unplaced.is_empty());
     assert_eq!(labeled.pages().count(), 3);
-    // Not unreadable: a short clean page, a blank capture, a few junk lines
-    // (an illustration), junk with a page number read with certainty.
+    // Not unreadable: a short clean page, junk with a page number read with
+    // certainty, a blank page whose number was read.
     let short = manual(
         4,
         SpreadSide::Single,
@@ -1155,17 +1155,28 @@ fn unreadable_shots_make_no_page() {
         None,
         "Chapter Two\nthe end of it all",
     );
+    let mut numbered = smeared(7, 12, None);
+    numbered.printed_number = Some(number_read(15, 0.95));
+    let mut numbered_blank = manual(8, SpreadSide::Single, 8, None, "");
+    numbered_blank.body.clear();
+    numbered_blank.printed_number = Some(number_read(16, 0.95));
+    for shot in [&short, &numbered, &numbered_blank] {
+        assert!(!bocr_ordering::is_unreadable(shot), "{}", shot.id);
+    }
+    // Set aside: a capture with no text and no number (the table seen while
+    // turning a page), a few junk lines with no number (nothing to place).
     let mut blank = manual(5, SpreadSide::Single, 5, None, "");
     blank.body.clear();
     let picture = smeared(6, 4, None);
-    let mut numbered = smeared(7, 12, None);
-    numbered.printed_number = Some(number_read(15, 0.95));
-    for shot in [&short, &blank, &picture, &numbered] {
-        assert!(!bocr_ordering::is_unreadable(shot), "{}", shot.id);
+    for shot in [&blank, &picture] {
+        assert!(bocr_ordering::is_unreadable(shot), "{}", shot.id);
     }
-    let book = solve(&[a, b, short, blank, picture, numbered], &[]);
-    assert!(book.unplaced.is_empty());
-    assert_eq!(book.pages().count(), 6);
+    let book = solve(
+        &[a, b, short, blank, picture, numbered, numbered_blank],
+        &[],
+    );
+    assert_eq!(book.unplaced, [5, 6]);
+    assert_eq!(book.pages().count(), 5);
 }
 
 /// A mostly unreadable hand shot whose readable lines match a page's lines

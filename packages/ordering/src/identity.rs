@@ -776,7 +776,10 @@ const READABLE_LINE_CONFIDENCE: f32 = 70.0;
 
 /// Whether `observation` is mostly unreadable (heavy smear, blur or curl).
 ///
-/// It is with at least [`UNREADABLE_MIN_LINES`] body lines, at least
+/// A shot with fewer than [`UNREADABLE_MIN_LINES`] body lines is unreadable
+/// when none of them reads plausibly and it has no page number (a stray shot
+/// of the table, or a blank page nothing could place). Otherwise it is with
+/// at least [`UNREADABLE_MIN_LINES`] body lines, at least
 /// [`UNREADABLE_SHARE`] of them unreadable — read below
 /// [`READABLE_LINE_CONFIDENCE`] and mostly garbage (badness by
 /// [`bocr_lexicon::assess_line`] above [`UNREADABLE_LINE_BADNESS`]; a line
@@ -790,13 +793,27 @@ const READABLE_LINE_CONFIDENCE: f32 = 70.0;
 #[must_use]
 pub fn is_unreadable(observation: &Observation) -> bool {
     let lines = observation.body.len();
-    if lines < UNREADABLE_MIN_LINES
-        || observation
-            .printed_number
-            .as_ref()
-            .is_some_and(|number| number.confidence >= UNREADABLE_LABEL_CONFIDENCE)
+    if observation
+        .printed_number
+        .as_ref()
+        .is_some_and(|number| number.confidence >= UNREADABLE_LABEL_CONFIDENCE)
     {
         return false;
+    }
+    if lines < UNREADABLE_MIN_LINES {
+        // Not one readable line and no page number: a stray shot (the table
+        // or floor, seen while turning a page) or a page nothing could place;
+        // as a page it would only add an empty "page" to the book.
+        return !observation.body.iter().any(|line| {
+            line.confidence >= READABLE_LINE_CONFIDENCE
+                && bocr_lexicon::assess_line(
+                    line.words
+                        .iter()
+                        .map(|word| (word.text.as_str(), word.confidence)),
+                )
+                .badness
+                    <= UNREADABLE_LINE_BADNESS
+        });
     }
     // Bad lines needed; lines read confidently and not layout-suspect are
     // readable without assessing their words (cheap check first).

@@ -131,7 +131,21 @@ proptest! {
         prop_assert!(eval.impure.is_empty(), "impure: {:?}", eval);
         prop_assert!(eval.split.is_empty(), "split: {:?}", eval);
         prop_assert!(eval.lost.is_empty(), "lost: {:?}", eval);
-        prop_assert_eq!(eval.pages, eval.captured + junk + eval.misread_extra_pages, "pages: {:?}", eval);
+        // Junk with nothing readable is set aside (no page); only junk is.
+        prop_assert!(
+            solved
+                .unplaced
+                .iter()
+                .all(|id| captured.truth.get(id).is_some_and(Option::is_none)),
+            "a book page was set aside: {:?}",
+            solved.unplaced
+        );
+        prop_assert_eq!(
+            eval.pages,
+            eval.captured + junk - solved.unplaced.len() + eval.misread_extra_pages,
+            "pages: {:?}",
+            eval
+        );
         prop_assert!(eval.order_errors.is_empty(), "order: {:?}", eval);
     }
 }
