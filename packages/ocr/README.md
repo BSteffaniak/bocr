@@ -19,18 +19,23 @@ Tesseract engine pool, page-number parsing and page quality grading for bocr.
 ## Slanted and curled pages (`ReadOptions::straighten`, default on)
 
 When perspective or page curl is not fully corrected, rows slope by different amounts down
-the page and Tesseract's line finder (one skew per page) reads them in overlapping pieces:
-the same words two or three times at shifted positions, or lines spanning several rows.
-`is_fragmented` spots that after the first pass (words of different lines overlapping on
-the same spot, many lines taller than 2.2 word heights, or fitted rows drifting by more
-than a word height across the page). Only then rows are straightened and the page read
-again: first with rows traced from the image (vertical strips' darkness profiles matched
-by correlation and followed from the middle, no OCR needed), else with rows fitted on the
-first reading (slope and curvature changing down the page), and, if the result is still
-doubtful, refined with a flexible fit on the straightened reading. The reading with the
-fewest duplicate words and suspect lines wins; boxes are mapped back to page pixels.
-Layout analysis (rows, margins, layout suspects, grading) runs in a levelled frame when a
-reading's rows slope, so sloped line boxes do not overlap their neighbours.
+the page and Tesseract's line finder (one skew per page) reads them in overlapping pieces.
+Before the read, rows are traced on the image (`trace_rows`, ~35 ms: vertical strips'
+darkness profiles matched by correlation and followed from the middle, no OCR); when they
+bend more than 0.8 line pitches away from one common skew, the straightened image is what
+is read (one read, no read-detect-reread). A reading still in overlapping pieces
+(`is_fragmented`: duplicate words, many lines taller than 2.2 word heights, rows drifting
+by more than a word height) gets one more try (a refinement fitted on it, or straightening
+when the image was read as is); the reading with fewer duplicate words and suspect lines
+wins. Boxes are mapped back to page pixels; layout analysis runs in a levelled frame when
+a reading's rows slope.
+
+## Edge cuts
+
+A line is cut at the image's left/right edge only when ink touches the border columns on
+at least 15% of its rows while the gaps above and below stay clear there (a shadow, the
+page edge or the table along the border is dark in the gaps too). A line that merely
+starts near the edge of a tight crop is complete.
 
 ## Speed
 

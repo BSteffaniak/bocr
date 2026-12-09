@@ -156,8 +156,9 @@ pub const SIMPLE_TERMS: usize = 4;
 /// All terms: the flexible model used to refine an already straightened reading.
 pub const ALL_TERMS: usize = 9;
 
-/// How text rows bend on the page: the vertical offset of a row at column `x` from where it
-/// crosses the pivot column, a polynomial in `dx = x - pivot` (degree 1-3: slope, curvature,
+/// How text rows bend on the page.
+///
+/// The vertical offset of a row at column `x` from where it crosses the pivot column is a polynomial in `dx = x - pivot` (degree 1-3: slope, curvature,
 /// a curled corner) whose coefficients change smoothly down the page (degree 2 in `y`:
 /// keystone, curl near one edge).
 #[derive(Clone, Debug, PartialEq)]
@@ -219,6 +220,60 @@ impl Straightening {
             }
         }
         largest
+    }
+
+    /// How far rows bend away from one common skew within a `width` x `height` image: the
+    /// largest offset left after removing the best single slope (least squares over a grid).
+    /// Tesseract corrects a uniform skew itself; a changing slope or a curve is what makes it
+    /// read rows in pieces.
+    #[must_use]
+    pub fn bend(&self, width: f32, height: f32) -> f32 {
+        let mut samples = Vec::with_capacity(81);
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let (x, y) = (width * i as f32 / 8.0, height * j as f32 / 8.0);
+                samples.push((x - self.pivot, self.offset(x, y)));
+            }
+        }
+        let (moment, energy) = samples
+            .iter()
+            .fold((0.0_f32, 0.0_f32), |(m, e), (dx, off)| {
+                (dx.mul_add(*off, m), dx.mul_add(*dx, e))
+            });
+        let skew = if energy > 0.0 { moment / energy } else { 0.0 };
+        samples
+            .iter()
+            .map(|(dx, off)| (off - skew * dx).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// Offsets of row `y` at columns `0..width` (as [`Self::offset`], computed once per row).
+    #[must_use]
+    pub fn row_offsets(&self, y: f32, width: usize) -> Vec<f32> {
+        let Some(traced) = &self.traced else {
+            return (0..width).map(|x| self.offset(x as f32, y)).collect();
+        };
+        // Offsets at the strip centres for this row, then linear across columns.
+        let at_centres: Vec<f32> = traced
+            .centres
+            .iter()
+            .map(|x| traced.offset(*x, y))
+            .collect();
+        let mut segment = 0;
+        (0..width)
+            .map(|x| {
+                let x = x as f32;
+                while segment + 2 < traced.centres.len() && x >= traced.centres[segment + 1] {
+                    segment += 1;
+                }
+                if traced.centres.len() < 2 {
+                    return at_centres.first().copied().unwrap_or(0.0);
+                }
+                let (left, right) = (traced.centres[segment], traced.centres[segment + 1]);
+                let along = (x - left) / (right - left).max(1.0);
+                (at_centres[segment + 1] - at_centres[segment]).mul_add(along, at_centres[segment])
+            })
+            .collect()
     }
 
     /// Source row (page image) of straightened pixel `(x, y)`.
@@ -467,6 +522,8 @@ fn solve(mut m: Vec<Vec<f64>>) -> Option<Vec<f32>> {
 /// vertical offset of the same row at each strip centre.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TracedRows {
+    /// Text line pitch measured on the image (pixels).
+    pub pitch: f32,
     /// Rows between traced rows.
     pub step: f32,
     /// Strip centres (columns), left to right.
@@ -510,6 +567,8 @@ impl TracedRows {
 
 /// Fewest columns per strip when tracing rows.
 const STRIP_WIDTH: usize = 80;
+/// Strip pairs matching in fewer than this fraction of their windows are not bent across.
+const MIN_MATCHED_WINDOWS: f32 = 0.4;
 /// Lowest normalized correlation of two strips' profiles for a measured shift.
 const MIN_CORRELATION: f32 = 0.4;
 
@@ -640,7 +699,9 @@ fn best_shift(a: &[f32], b: &[f32], centre: usize, half: usize, reach: usize) ->
     (shift as f32 + refine, score)
 }
 
-/// Traces text rows across `image` from its pixels, without OCR: the image is cut into
+/// Traces text rows across `image` from its pixels, without OCR.
+///
+/// The image is cut into
 /// vertical strips (at least [`STRIP_WIDTH`] columns), each strip's darkness profile down
 /// the page is compared with its neighbour's in windows of a few lines (normalized
 /// correlation, shifts up to 0.45 line pitch so neighbouring rows cannot be confused), and
@@ -674,6 +735,14 @@ pub fn trace_rows(image: &GrayImage) -> Option<Straightening> {
                 (score >= MIN_CORRELATION).then_some(shift)
             })
             .collect();
+        // A pair that rarely matches (a gutter, a neighbouring page's strip, a hand) says
+        // nothing about how rows bend: no shift across it.
+        let matched = measured.iter().filter(|m| m.is_some()).count();
+        #[allow(clippy::cast_precision_loss)] // window counts
+        if (matched as f32) < MIN_MATCHED_WINDOWS * measured.len() as f32 {
+            shifts.push(vec![0.0; measured.len()]);
+            continue;
+        }
         let filled: Vec<f32> = (0..measured.len())
             .map(|w| {
                 measured[w].unwrap_or_else(|| {
@@ -717,6 +786,7 @@ pub fn trace_rows(image: &GrayImage) -> Option<Straightening> {
     let mut fit = Straightening::slanted(0.0, 0.0, width as f32, height as f32);
     fit.pivot = centres[middle];
     fit.traced = Some(std::sync::Arc::new(TracedRows {
+        pitch,
         step: row_step,
         centres,
         offsets,
@@ -733,8 +803,9 @@ pub fn straighten(image: &GrayImage, fit: &Straightening) -> GrayImage {
     let (width, height) = (image.width as usize, image.height as usize);
     let mut data = vec![255_u8; width * height];
     for y in 0..height {
-        for x in 0..width {
-            let source = fit.source_y(x as f32, y as f32);
+        let offsets = fit.row_offsets(y as f32, width);
+        for (x, offset) in offsets.iter().enumerate() {
+            let source = y as f32 + offset;
             if source < 0.0 || source > (height - 1) as f32 {
                 continue;
             }

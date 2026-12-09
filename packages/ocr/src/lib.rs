@@ -47,7 +47,8 @@ pub use occlusion::{
     apply_occlusion, mark_edge_cuts, trusted_occluders,
 };
 pub use pool::{
-    JUNK_CONFIDENCE, OcrPool, PageLayout, QUICK_STRIP, ReadOptions, ReadTimings, TARGET_X_HEIGHT,
+    JUNK_CONFIDENCE, OcrPool, PRE_STRAIGHTEN_PITCHES, PageLayout, QUICK_STRIP, ReadOptions,
+    ReadTimings, TARGET_X_HEIGHT,
 };
 pub use quality::{
     ACCEPTABLE_SCORE, BLURRY_SHARPNESS, GARBLED_RATIO, GLARE_FRACTION, GOOD_SCORE,
@@ -56,8 +57,8 @@ pub use quality::{
 };
 pub use scale::{estimate_x_height, resize};
 pub use straighten::{
-    DUPLICATE_FRACTION, MIN_DUPLICATE_WORDS, MIN_TALL_LINES, TALL_LINE_HEIGHTS,
-    TALL_LINES_FRACTION, is_fragmented,
+    DUPLICATE_FRACTION, MIN_DUPLICATE_WORDS, MIN_TALL_LINES, Straightening, TALL_LINE_HEIGHTS,
+    TALL_LINES_FRACTION, TracedRows, is_fragmented, trace_rows,
 };
 
 /// Errors from OCR.

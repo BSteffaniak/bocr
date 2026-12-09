@@ -459,8 +459,9 @@ impl OcrPool {
         metrics: &FrameMetrics,
         options: &ReadOptions,
     ) -> Result<(PageReading, ReadTimings), OcrError> {
-        let (ocr, mut timings) = self.full_ocr_timed(page, ppi, options)?;
+        let (mut ocr, mut timings) = self.full_ocr_timed(page, ppi, options)?;
         let started = Instant::now();
+        crate::occlusion::mark_edge_cuts(&mut ocr, page);
         let occluded: Vec<BBox> = options
             .occluded
             .iter()
@@ -511,7 +512,6 @@ impl OcrPool {
         let started = Instant::now();
         image_view(page)?;
         let prepared = prepare(page, ppi, options);
-        let image = image_view(prepared.image.as_ref())?;
         let mut timings = ReadTimings {
             prepare: started.elapsed(),
             ..ReadTimings::default()
@@ -529,21 +529,12 @@ impl OcrPool {
                 },
             )?))
         };
-        let pass = Instant::now();
-        let mut lines = recognize(image)?;
-        timings.first_pass = pass.elapsed();
-        let mut working = std::borrow::Cow::Borrowed(prepared.image.as_ref());
-        let mut chain: Vec<Straightening> = Vec::new();
-        if options.straighten && crate::straighten::is_fragmented(&lines, prepared.image.width) {
-            let pass = Instant::now();
-            let straightened = straighten_reading(prepared.image.as_ref(), &lines, &recognize)?;
-            if let Some((image, again, fits)) = straightened {
-                working = std::borrow::Cow::Owned(image);
-                lines = again;
-                chain = fits;
-            }
-            timings.straighten = pass.elapsed();
-        }
+        let (working, mut lines, chain) = read_straightened(
+            prepared.image.as_ref(),
+            options.straighten,
+            &recognize,
+            &mut timings,
+        )?;
         let split = if options.split_columns {
             crate::columns::find_split(&lines, working.width, working.height)
         } else {
@@ -596,6 +587,90 @@ impl OcrPool {
     }
 }
 
+/// The image read, its lines and the straightening fits applied to get it.
+type Reading<'a> = (
+    std::borrow::Cow<'a, GrayImage>,
+    Vec<OcrLine>,
+    Vec<Straightening>,
+);
+
+/// Reads `image` with bending rows straightened: rows traced on the image
+/// ([`crate::trace_rows`]) that bend [`PRE_STRAIGHTEN_PITCHES`] line pitches away from one
+/// skew are straightened before the read (one read instead of read, detect, re-read). A
+/// reading still in overlapping pieces ([`crate::is_fragmented`]) gets one more try: a
+/// refinement fitted on it when the image was straightened, else straightening; the
+/// reading with the lower [`fragmentation_cost`] wins. Returns the image read, its lines
+/// and the fits applied (empty: the image as given).
+///
+/// # Errors
+///
+/// * [`OcrError`] from recognition
+fn read_straightened<'a>(
+    image: &'a GrayImage,
+    straighten: bool,
+    recognize: &dyn Fn(ImageView<'_>) -> Result<Vec<OcrLine>, OcrError>,
+    timings: &mut ReadTimings,
+) -> Result<Reading<'a>, OcrError> {
+    let pass = Instant::now();
+    let trace = if straighten {
+        crate::straighten::trace_rows(image)
+    } else {
+        None
+    };
+    #[allow(clippy::cast_precision_loss)] // page sizes are far below 2^24
+    let bends = trace.as_ref().is_some_and(|fit| {
+        let pitch = fit.traced.as_ref().map_or(0.0, |traced| traced.pitch);
+        fit.bend(image.width as f32, image.height as f32) >= PRE_STRAIGHTEN_PITCHES * pitch
+    });
+    let mut working = std::borrow::Cow::Borrowed(image);
+    let mut chain: Vec<Straightening> = Vec::new();
+    if let Some(fit) = trace.as_ref().filter(|_| bends) {
+        working = std::borrow::Cow::Owned(crate::straighten::straighten(image, fit));
+        chain.push(fit.clone());
+    }
+    timings.straighten = pass.elapsed();
+    let pass = Instant::now();
+    let mut lines = recognize(image_view(working.as_ref())?)?;
+    timings.first_pass = pass.elapsed();
+    if !(straighten && crate::straighten::is_fragmented(&lines, working.width)) {
+        return Ok((working, lines, chain));
+    }
+    let pass = Instant::now();
+    let retry = if chain.is_empty() {
+        trace
+            .or_else(|| {
+                crate::straighten::fit_slopes(
+                    &lines,
+                    working.width,
+                    crate::straighten::SIMPLE_TERMS,
+                )
+            })
+            .map(|fit| (image.clone(), vec![fit]))
+    } else {
+        crate::straighten::fit_slopes(&lines, working.width, crate::straighten::ALL_TERMS).map(
+            |fit| {
+                let mut fits = chain.clone();
+                fits.push(fit);
+                (working.as_ref().clone(), fits)
+            },
+        )
+    };
+    if let Some((base, fits)) = retry
+        && let Some(fit) = fits.last()
+    {
+        let flat = crate::straighten::straighten(&base, fit);
+        let again = recognize(image_view(&flat)?)?;
+        timings.retries += 1;
+        if fragmentation_cost(&again) < fragmentation_cost(&lines) {
+            lines = again;
+            working = std::borrow::Cow::Owned(flat);
+            chain = fits;
+        }
+    }
+    timings.straighten += pass.elapsed();
+    Ok((working, lines, chain))
+}
+
 /// Maps boxes of the working image to page pixels: back through the straightening fits
 /// (last first), then the rescale.
 fn to_page_pixels(lines: &mut [OcrLine], chain: &[Straightening], scale: f32) {
@@ -615,90 +690,9 @@ fn to_page_pixels(lines: &mut [OcrLine], chain: &[Straightening], scale: f32) {
     }
 }
 
-/// A straightened image, its reading and the fits that produced it (applied in order).
-type Straightened = (GrayImage, Vec<OcrLine>, Vec<Straightening>);
-
-/// Straightens the rows of a fragmented reading (`first`, of `original`) and reads again,
-/// returning the best straightened reading if it beats `first` (lower
-/// [`fragmentation_cost`]).
-///
-/// Rows traced from the image come first (they need no usable OCR geometry); rows fitted on
-/// the first reading when tracing did not help; a flexible refinement fitted on the best
-/// straightened reading if that is still [`doubtful`].
-///
-/// # Errors
-///
-/// * [`OcrError`] from recognition
-fn straighten_reading(
-    original: &GrayImage,
-    first: &[OcrLine],
-    recognize: &dyn Fn(ImageView<'_>) -> Result<Vec<OcrLine>, OcrError>,
-) -> Result<Option<Straightened>, OcrError> {
-    let mut cost = fragmentation_cost(first);
-    let mut best: Option<Straightened> = None;
-    let mut attempt = |fits: Vec<Straightening>,
-                       base: &GrayImage,
-                       best: &mut Option<Straightened>|
-     -> Result<(), OcrError> {
-        let Some(fit) = fits.last() else {
-            return Ok(());
-        };
-        let flat = crate::straighten::straighten(base, fit);
-        let again = recognize(image_view(&flat)?)?;
-        let again_cost = fragmentation_cost(&again);
-        log::debug!(
-            "ocr.straighten traced={} fits={} cost_before={cost} cost_after={again_cost}",
-            fit.traced.is_some(),
-            fits.len()
-        );
-        if again_cost < cost {
-            cost = again_cost;
-            *best = Some((flat, again, fits));
-        }
-        Ok(())
-    };
-    if let Some(fit) = crate::straighten::trace_rows(original) {
-        attempt(vec![fit], original, &mut best)?;
-    }
-    if best.is_none()
-        && let Some(fit) =
-            crate::straighten::fit_slopes(first, original.width, crate::straighten::SIMPLE_TERMS)
-    {
-        attempt(vec![fit], original, &mut best)?;
-    }
-    let refinement = best.as_ref().and_then(|(image, lines, fits)| {
-        doubtful(lines, image.width)
-            .then(|| {
-                crate::straighten::fit_slopes(lines, image.width, crate::straighten::ALL_TERMS).map(
-                    |fit| {
-                        let mut chain = fits.clone();
-                        chain.push(fit);
-                        (image.clone(), chain)
-                    },
-                )
-            })
-            .flatten()
-    });
-    if let Some((base, fits)) = refinement {
-        attempt(fits, &base, &mut best)?;
-    }
-    Ok(best)
-}
-
-/// A reading with more than one suspect line in this many is still doubtful after
-/// straightening (another straightening is tried).
-const REFINE_SUSPECT_LINES: usize = 8;
-
-/// Whether a reading still looks fragmented or has many suspect lines.
-fn doubtful(lines: &[OcrLine], width: u32) -> bool {
-    crate::straighten::is_fragmented(lines, width)
-        || lines
-            .iter()
-            .filter(|line| crate::assess::assess_line(line).suspect)
-            .count()
-            * REFINE_SUSPECT_LINES
-            > lines.len()
-}
+/// Rows traced on the image bending this many line pitches away from one common skew are
+/// straightened before the page is read.
+pub const PRE_STRAIGHTEN_PITCHES: f32 = 0.8;
 
 /// How fragmented a reading is: words read twice by overlapping lines, plus suspect lines
 /// (lower is better).
@@ -718,9 +712,11 @@ pub struct ReadTimings {
     pub prepare: Duration,
     /// The first Tesseract pass over the whole page.
     pub first_pass: Duration,
-    /// Straightening a fragmented reading and reading it again
+    /// Tracing and straightening rows, and re-reading a fragmented reading
     /// ([`ReadOptions::straighten`]).
     pub straighten: Duration,
+    /// Extra reads of a still fragmented reading (at most 1).
+    pub retries: u32,
     /// Whether the straightened reading was kept.
     pub straightened: bool,
     /// Re-reading columns after a column gap was found ([`ReadOptions::split_columns`]).
@@ -761,9 +757,10 @@ pub struct ReadOptions {
     /// neighbour strip (default true). Costs one or two extra reads, only when a column gap
     /// is found.
     pub split_columns: bool,
-    /// When the first reading is fragmented (a slanted page read in overlapping pieces),
-    /// straighten the text rows and read again, keeping the better reading (default true).
-    /// Costs one extra read, only for fragmented readings.
+    /// Straighten bending text rows (default true): rows traced on the image
+    /// ([`crate::trace_rows`]) that bend [`PRE_STRAIGHTEN_PITCHES`] line pitches away from
+    /// one skew are straightened before the read; a reading still in overlapping pieces
+    /// ([`crate::is_fragmented`]) gets one more try, and the better reading wins.
     pub straighten: bool,
     /// After a column gap is found, re-read each kept column on its own (`true`), or cut
     /// the first reading's lines at the gap (`false`, no extra Tesseract pass).

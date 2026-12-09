@@ -661,8 +661,9 @@ pub fn interpret(ocr: PageOcr, metrics: &FrameMetrics) -> PageReading {
 /// image).
 ///
 /// First [`crate::apply_occlusion`] drops words under the occluders and splits and
-/// cut-marks the lines they interrupt, and [`crate::mark_edge_cuts`] marks lines cut by the
-/// image's side edges; then the page is interpreted with
+/// cut-marks the lines they interrupt (lines cut by the image's edges are marked when the
+/// page is read, from its pixels: [`crate::mark_edge_cuts`]); then the page is interpreted
+/// with
 /// [`crate::layout_suspects_with`] and [`crate::grade_with`], so holes and missing text
 /// explained by the occluders are not counted as misreads. Occluders over readable text are
 /// dropped first ([`crate::trusted_occluders`]); the rest are recorded on
@@ -672,7 +673,6 @@ pub fn interpret_with(mut ocr: PageOcr, metrics: &FrameMetrics, occluded: &[BBox
     let trusted = crate::occlusion::trusted_occluders(&ocr, occluded);
     let occluded = trusted.as_slice();
     crate::occlusion::apply_occlusion(&mut ocr, occluded);
-    crate::occlusion::mark_edge_cuts(&mut ocr);
     // Layout analysis in a levelled frame when rows slope (a page photographed at an
     // angle): sloped line boxes would overlap their neighbours.
     let (mut frame, frame_occluded) = crate::straighten::level(&ocr, occluded)

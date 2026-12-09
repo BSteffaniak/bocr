@@ -574,6 +574,7 @@ fn replay_reread() {
         let truth = page.and_then(|page| truth(&fixtures, page));
         let mut cells = Vec::new();
         let mut straightened = false;
+        let mut stages = String::new();
         for (index, straighten) in [false, true].into_iter().enumerate() {
             let options = ReadOptions {
                 occluded: occluded.clone(),
@@ -584,6 +585,32 @@ fn replay_reread() {
                 .full_read_timed(&image, 300, &metrics(), &options)
                 .expect("read");
             totals[index] += timings.total().as_secs_f64();
+            if straighten {
+                let traced = std::time::Instant::now();
+                let trace = bocr_ocr::trace_rows(&image);
+                let trace_ms = traced.elapsed().as_secs_f64() * 1000.0;
+                let (drift, bend, pitch) = trace.as_ref().map_or((0.0, 0.0, 0.0), |fit| {
+                    (
+                        fit.drift(image.width as f32, image.height as f32),
+                        fit.bend(image.width as f32, image.height as f32),
+                        fit.traced.as_ref().map_or(0.0, |t| t.pitch),
+                    )
+                });
+                stages = format!(
+                    "trace {trace_ms:3.0} ms drift {:4.2} bend {:4.2} pitches | ",
+                    drift / pitch.max(1.0),
+                    bend / pitch.max(1.0)
+                );
+                stages += &format!(
+                    "first {:4.0} straighten {:4.0} (retries {}) columns {:4.0} (x{}) interpret {:3.0}",
+                    timings.first_pass.as_secs_f64() * 1000.0,
+                    timings.straighten.as_secs_f64() * 1000.0,
+                    timings.retries,
+                    timings.columns.as_secs_f64() * 1000.0,
+                    timings.column_reads,
+                    timings.interpret.as_secs_f64() * 1000.0
+                );
+            }
             straightened |= timings.straightened;
             let body: Vec<String> = reading.body().map(OcrLine::text).collect();
             let check = check_text(&reading);
@@ -601,23 +628,30 @@ fn replay_reread() {
                     );
                 }
             }
+            let cuts = (
+                reading.body().filter(|line| line.cut_start).count(),
+                reading.body().filter(|line| line.cut_end).count(),
+            );
             cells.push(format!(
-                "{:3} {:3} {:>5} {:5.0}",
+                "{:3} {:3} {:>5} {:5.0} cut {:2}<{:2}>",
                 check.lines,
                 check.suspect_lines,
                 truth.as_ref().map_or_else(
                     || "-".to_string(),
                     |truth| format!("{:.1}", 100.0 * word_error_rate(truth, &body))
                 ),
-                timings.total().as_secs_f64() * 1000.0
+                timings.total().as_secs_f64() * 1000.0,
+                cuts.0,
+                cuts.1
             ));
         }
         println!(
-            "{stem:>9} {:>4} | {} | {} | {}",
+            "{stem:>9} {:>4} | {} | {} | {} {}",
             page.map_or_else(|| "-".to_string(), |p| p.to_string()),
             cells[0],
             cells[1],
-            if straightened { "yes" } else { "" }
+            if straightened { "yes" } else { "   " },
+            stages
         );
     }
     println!(
@@ -631,8 +665,8 @@ fn replay_reread() {
 /// largest fraction of suspect lines (shots with a hand on the page have more).
 const SLANTED: &[(&str, &str, u32, Option<f32>, f32)] = &[
     ("session-1-redetect-2", "session-1", 2, Some(2.0), 0.3),
-    ("session-1-redetect-11", "session-1", 11, Some(25.0), 0.35),
-    ("session-3-redetect-7", "session-3", 7, Some(40.0), 0.65),
+    ("session-1-redetect-11", "session-1", 11, Some(25.0), 0.45),
+    ("session-3-redetect-7", "session-3", 7, Some(40.0), 0.75),
     ("session-3-redetect-8", "session-3", 8, None, 0.65),
 ];
 

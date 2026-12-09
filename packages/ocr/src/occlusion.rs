@@ -6,6 +6,7 @@
 #![allow(clippy::cast_precision_loss)]
 
 use bocr_ocr_models::{BBox, OcrLine, OcrWord, PageOcr};
+use bocr_vision_models::GrayImage;
 
 /// Occluders are grown by this many median word heights before testing words: glyphs read
 /// from a finger's soft edge sit just outside the box vision reports.
@@ -33,8 +34,6 @@ const JUNK_CONFIDENCE: f32 = 30.0;
 const INSET_HEIGHTS: f32 = 2.5;
 /// Lines (above and below) used to find a line's column edges.
 const COLUMN_WINDOW: usize = 8;
-/// A word within this many pixels of the image's left/right edge is cut by it.
-const EDGE_TOUCH: i32 = 3;
 
 fn median(values: &mut [f32]) -> Option<f32> {
     if values.is_empty() {
@@ -323,38 +322,130 @@ pub fn apply_occlusion(ocr: &mut PageOcr, occluded: &[BBox]) {
     ocr.lines = out;
 }
 
-/// Marks lines cut by the image's left or right edge.
-///
-/// A first word touching the left edge (or starting lowercase within a word height of it)
-/// sets [`OcrLine::cut_start`], a last word touching the right edge sets
-/// [`OcrLine::cut_end`].
-pub fn mark_edge_cuts(ocr: &mut PageOcr) {
-    let Ok(width) = i32::try_from(ocr.width) else {
-        return;
+/// Border columns checked for ink at a line's row.
+const BORDER_COLUMNS: usize = 2;
+/// A line's row band needs ink at the border on at least this fraction of its rows...
+pub const BORDER_INK_ROWS: f32 = 0.15;
+/// ...and the gaps just above and below it at most this much (a shadow or page edge along
+/// the border is dark there too).
+const BORDER_GAP_ROWS: f32 = 0.05;
+
+/// Fraction of `rows` whose border columns (left or right) are darker than `threshold`.
+fn border_ink(page: &GrayImage, rows: std::ops::Range<usize>, left: bool, threshold: u8) -> f32 {
+    let width = page.width as usize;
+    let columns = if left {
+        0..BORDER_COLUMNS.min(width)
+    } else {
+        width.saturating_sub(BORDER_COLUMNS)..width
     };
-    if width == 0 {
-        return;
+    let total = rows.len();
+    if total == 0 {
+        return 0.0;
     }
-    let touch = EDGE_TOUCH.max(width / 400);
-    #[allow(clippy::cast_possible_truncation)] // small pixel distances
-    let near = word_height(ocr).round() as i32;
-    for line in &mut ocr.lines {
-        if let Some(first) = line.words.first() {
-            let lowercase = first
-                .text
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .is_some_and(char::is_lowercase);
-            if first.bbox.left <= touch || (lowercase && first.bbox.left <= near) {
-                line.cut_start = true;
+    let dark = rows
+        .filter(|y| {
+            columns
+                .clone()
+                .any(|x| page.data.get(y * width + x).is_some_and(|v| *v < threshold))
+        })
+        .count();
+    dark as f32 / total as f32
+}
+
+/// Darkness threshold between paper and ink of a line: the paper level (upper quartile)
+/// and ink level (darkest twentieth) of its box, split 60/40 towards the paper.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values
+fn ink_threshold(page: &GrayImage, bbox: &BBox) -> Option<u8> {
+    let width = page.width as usize;
+    let height = page.height as usize;
+    let (left, right) = (
+        usize::try_from(bbox.left.max(0)).ok()?.min(width),
+        usize::try_from(bbox.right.max(0)).ok()?.min(width),
+    );
+    let (top, bottom) = (
+        usize::try_from(bbox.top.max(0)).ok()?.min(height),
+        usize::try_from(bbox.bottom.max(0)).ok()?.min(height),
+    );
+    let mut histogram = [0_u32; 256];
+    let mut count = 0_u32;
+    for y in top..bottom {
+        for value in &page.data[y * width + left..y * width + right] {
+            histogram[usize::from(*value)] += 1;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let quantile = |q: f32| {
+        let target = (count as f32 * q) as u32;
+        let mut seen = 0;
+        for (value, n) in histogram.iter().enumerate() {
+            seen += n;
+            if seen > target {
+                return value as f32;
             }
         }
-        if line
-            .words
-            .last()
-            .is_some_and(|last| last.bbox.right >= width - touch)
-        {
-            line.cut_end = true;
+        255.0
+    };
+    let (ink, paper) = (quantile(0.05), quantile(0.75));
+    (paper - ink >= 30.0).then(|| (0.6f32.mul_add(paper - ink, ink)).round() as u8)
+}
+
+/// Marks lines cut by the image's left or right edge.
+///
+/// Only when the print continues beyond the edge, i.e. ink touches the border columns on at least [`BORDER_INK_ROWS`] of
+/// the line's rows while the gaps just above and below the line stay clear there (a shadow,
+/// the page edge or the table along the border is dark in the gaps too). A line whose
+/// first word merely sits near the edge (a tight crop) is complete. `page` is the image the
+/// line boxes refer to.
+pub fn mark_edge_cuts(ocr: &mut PageOcr, page: &GrayImage) {
+    let (Ok(width), Ok(rows)) = (i32::try_from(page.width), usize::try_from(page.height)) else {
+        return;
+    };
+    if width == 0 || rows == 0 {
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation)] // small pixel distances
+    let near = word_height(ocr).round() as i32;
+    let band = |top: i32, bottom: i32| {
+        usize::try_from(top.max(0)).unwrap_or(0).min(rows)
+            ..usize::try_from(bottom.max(0)).unwrap_or(0).min(rows)
+    };
+    for line in &mut ocr.lines {
+        let bbox = line.bbox;
+        let gap = (bbox.height() / 3).max(2);
+        let ends = [
+            (
+                true,
+                line.words.first().is_some_and(|w| w.bbox.left <= near),
+            ),
+            (
+                false,
+                line.words
+                    .last()
+                    .is_some_and(|w| w.bbox.right >= width - near),
+            ),
+        ];
+        for (left, near_edge) in ends {
+            if !near_edge {
+                continue;
+            }
+            let Some(threshold) = ink_threshold(page, &bbox) else {
+                continue;
+            };
+            let inside = border_ink(page, band(bbox.top, bbox.bottom), left, threshold);
+            let above = border_ink(page, band(bbox.top - gap, bbox.top), left, threshold);
+            let below = border_ink(page, band(bbox.bottom, bbox.bottom + gap), left, threshold);
+            let gaps = above.max(below);
+            let allowed = BORDER_GAP_ROWS.max(inside / 3.0);
+            if inside >= BORDER_INK_ROWS && gaps <= allowed {
+                if left {
+                    line.cut_start = true;
+                } else {
+                    line.cut_end = true;
+                }
+            }
         }
     }
 }
@@ -491,17 +582,62 @@ mod tests {
         assert!(ocr.lines.iter().all(|line| !line.cut_start));
     }
 
+    /// A white page with glyph-like strokes in every word box of `ocr`.
+    fn printed(ocr: &PageOcr) -> GrayImage {
+        let mut image = GrayImage::filled(WIDTH, HEIGHT, 235);
+        let width = WIDTH as usize;
+        for word in ocr.lines.iter().flat_map(|line| &line.words) {
+            let b = word.bbox;
+            for y in (b.top + 6).max(0)..(b.bottom - 6) {
+                for x in b.left.max(0)..b.right.min(i32::try_from(WIDTH).unwrap()) {
+                    // Strokes; a glyph cut by the border is ink up to the border.
+                    if x % 6 < 3 || x >= i32::try_from(WIDTH).unwrap() - 2 {
+                        image.data
+                            [usize::try_from(y).unwrap() * width + usize::try_from(x).unwrap()] =
+                            30;
+                    }
+                }
+            }
+        }
+        image
+    }
+
     #[test]
-    fn edge_cuts() {
-        let mut lines = body(3, BODY_TOP, 92.0);
+    fn edge_cuts_need_ink_at_the_border() {
+        let mut lines = body(4, BODY_TOP, 92.0);
+        // Cut by the crop: print runs into the left border.
         lines[0] = text_line(&["ristian", "form", "of"], 0, BODY_TOP, 80.0);
-        lines[1] = text_line(&["the", "Jewish", "law."], 30, BODY_TOP + PITCH, 80.0);
+        // A complete line of a tight crop: starts a few pixels from the edge.
+        lines[1] = text_line(
+            &["women", "in", "a", "household"],
+            4,
+            BODY_TOP + PITCH,
+            80.0,
+        );
         let mut ocr = page(lines);
+        // Cut at the right edge.
         let last = ocr.lines[2].words.len() - 1;
-        ocr.lines[2].words[last].bbox.right = i32::try_from(WIDTH).unwrap() - 1;
-        mark_edge_cuts(&mut ocr);
+        ocr.lines[2].words[last].bbox.right = i32::try_from(WIDTH).unwrap();
+        let image = printed(&ocr);
+        mark_edge_cuts(&mut ocr, &image);
         assert!(ocr.lines[0].cut_start && !ocr.lines[0].cut_end);
-        assert!(ocr.lines[1].cut_start, "lowercase start right at the edge");
+        assert!(!ocr.lines[1].cut_start, "a tight crop is not a cut");
         assert!(!ocr.lines[2].cut_start && ocr.lines[2].cut_end);
+        assert!(!ocr.lines[3].cut_start && !ocr.lines[3].cut_end);
+    }
+
+    #[test]
+    fn a_dark_border_is_not_print() {
+        let mut lines = body(4, BODY_TOP, 92.0);
+        lines[0] = text_line(&["women", "in", "a", "household"], 2, BODY_TOP, 80.0);
+        let mut ocr = page(lines);
+        let mut image = printed(&ocr);
+        // The table along the left border, all the way down.
+        for y in 0..HEIGHT as usize {
+            image.data[y * WIDTH as usize] = 20;
+            image.data[y * WIDTH as usize + 1] = 20;
+        }
+        mark_edge_cuts(&mut ocr, &image);
+        assert!(ocr.lines.iter().all(|line| !line.cut_start));
     }
 }

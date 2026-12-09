@@ -41,14 +41,9 @@ const MIN_CHAIN_BANDS: usize = 5;
 const MIN_CHAIN_FRACTION: f32 = 0.35;
 /// Fewest words on each side of the gap over the whole page.
 const MIN_COLUMN_WORDS: usize = 15;
-/// A column narrower than this fraction of the image whose lines mostly touch the outer
-/// image edge is a cut-off strip of the neighbouring page.
+/// A column at the side narrower than this fraction of the image is a strip of the
+/// neighbouring page.
 pub const NEIGHBOUR_STRIP_WIDTH: f32 = 0.35;
-/// Fraction of a strip's bands whose outermost word touches the image edge for it to count
-/// as cut off.
-const CUT_BANDS_FRACTION: f32 = 0.5;
-/// Words within this fraction of the image width from its edge touch it.
-const EDGE_FRACTION: f32 = 0.02;
 
 /// A vertical gap between two text columns and which columns to read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,44 +240,9 @@ fn gap_path(
         .collect()
 }
 
-/// Whether most bands of a column's words (`side`) reach the image's outer edge (left
-/// when `outer_left`): its lines are cut by the image edge.
-#[allow(clippy::cast_possible_truncation)] // pixel distances
-fn is_cut_off(
-    side: &[&&OcrWord],
-    outer_left: bool,
-    bands: usize,
-    band_height: i32,
-    width: i32,
-) -> bool {
-    let edge = (width as f32 * EDGE_FRACTION).round() as i32;
-    let mut touching = 0;
-    let mut counted = 0;
-    for band in 0..bands {
-        let in_band = side
-            .iter()
-            .filter(|word| usize::try_from(centre_y(word) / band_height).is_ok_and(|b| b == band));
-        let outer = if outer_left {
-            in_band.map(|word| word.bbox.left).min()
-        } else {
-            in_band.map(|word| word.bbox.right).max()
-        };
-        if let Some(outer) = outer {
-            counted += 1;
-            touching += usize::from(if outer_left {
-                outer <= edge
-            } else {
-                outer >= width - edge
-            });
-        }
-    }
-    counted > 0 && touching as f32 >= CUT_BANDS_FRACTION * counted as f32
-}
-
 /// Finds a vertical gap separating two text columns in a first-pass reading of a
-/// `width` x `height` image, and decides which columns to read: a narrow column
-/// ([`NEIGHBOUR_STRIP_WIDTH`]) whose lines mostly touch the outer image edge is a cut-off
-/// strip of the neighbouring page and is dropped.
+/// `width` x `height` image, and decides which columns to read: a narrow column at the side
+/// ([`NEIGHBOUR_STRIP_WIDTH`]) is a strip of the neighbouring page and is dropped.
 #[must_use]
 pub fn find_split(lines: &[OcrLine], width: u32, height: u32) -> Option<ColumnSplit> {
     let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else {
@@ -359,11 +319,10 @@ pub fn find_split(lines: &[OcrLine], width: u32, height: u32) -> Option<ColumnSp
         .map(|(left, right)| (left + right) as f32 / 2.0)
         .sum::<f32>()
         / gap.len().max(1) as f32;
-    let cut = |side: &[&&OcrWord], outer_left: bool| {
-        is_cut_off(side, outer_left, bands, band_height, width)
-    };
-    let left_strip = mean_gap < NEIGHBOUR_STRIP_WIDTH * width as f32 && cut(&left, true);
-    let right_strip = mean_gap > (1.0 - NEIGHBOUR_STRIP_WIDTH) * width as f32 && cut(&right, false);
+    // A text column at the side narrower than this is a strip of the neighbouring page
+    // (whether or not its lines reach the image edge: crops may keep a margin).
+    let left_strip = mean_gap < NEIGHBOUR_STRIP_WIDTH * width as f32;
+    let right_strip = mean_gap > (1.0 - NEIGHBOUR_STRIP_WIDTH) * width as f32;
     #[allow(clippy::cast_possible_truncation)] // pixel distances
     let margin = (word_height * MASK_MARGIN_HEIGHTS).round() as i32;
     let split = ColumnSplit {
