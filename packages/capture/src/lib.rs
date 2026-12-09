@@ -18,5 +18,5 @@ pub use controller::{
 };
 pub use pipeline::{
     ObservationId, PageProcessor, PageReader, PageSink, Pipeline, PipelineConfig, PipelineError,
-    StillJob,
+    StageTimings, StillJob,
 };

@@ -13,6 +13,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -172,6 +174,17 @@ fun ScanScreen(
                 badgeTopInset = statusBar + with(density) { 96.dp.toPx() },
                 badgeBottomInset = navBar + with(density) { 110.dp.toPx() },
             )
+            // A short white flash for every photo taken, like a shutter.
+            val flash = remember { Animatable(0f) }
+            LaunchedEffect(state.shots) {
+                if (state.shots > 0) {
+                    flash.snapTo(0.55f)
+                    flash.animateTo(0f, tween(durationMillis = 350))
+                }
+            }
+            if (flash.value > 0f) {
+                Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = flash.value)))
+            }
         } else {
             PermissionRationale(
                 permanentlyDenied = askedOnce,

@@ -57,6 +57,9 @@ struct ReadingRecord<'a> {
     observation_id: i64,
     side: PageSide,
     body: Vec<String>,
+    /// Where this page's time went (ms): cutting out, margin pass, waiting
+    /// for a worker, full OCR.
+    timings: (u64, u64, u64, u64),
     reading: &'a PageReading,
 }
 
@@ -308,12 +311,19 @@ impl Recorder {
         observation_id: i64,
         side: PageSide,
         reading: &PageReading,
+        timings: &bocr_capture::StageTimings,
     ) {
         let record = ReadingRecord {
             trigger_id,
             observation_id,
             side,
             body: reading.body().map(bocr_ocr_models::OcrLine::text).collect(),
+            timings: (
+                timings.vision_ms,
+                timings.quick_ms,
+                timings.queued_ms,
+                timings.full_ms,
+            ),
             reading,
         };
         self.write_json(

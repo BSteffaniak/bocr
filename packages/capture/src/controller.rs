@@ -193,6 +193,10 @@ pub struct FrameDecision {
 /// Outcome of one page of a still.
 #[derive(Clone, Debug, PartialEq)]
 struct PageResult {
+    /// The still it came from, and whether it is only the early guess from
+    /// still processing (replaced by full OCR's result).
+    trigger_id: u64,
+    provisional: bool,
     label: Option<String>,
     complete: bool,
     /// Unread areas, normalized to the page region.
@@ -354,21 +358,13 @@ impl CaptureController {
             .map(|(_, fingerprint)| *fingerprint);
         // Shown while the page it was taken of is still in view, even when
         // the result arrives long after the still.
-        if self.trigger_epochs.get(&trigger_id) == Some(&self.epoch) {
-            self.shown.insert(
-                side,
-                PageResult {
-                    label: outcome.label.clone(),
-                    complete: outcome.complete,
-                    missing: outcome.missing.clone(),
-                    where_missing: outcome.where_missing.clone(),
-                },
-            );
-        }
+        self.show(trigger_id, side, &outcome, false);
         if let Some(last) = self.last.as_mut().filter(|l| l.trigger_id == trigger_id) {
             last.results.insert(
                 side,
                 PageResult {
+                    trigger_id,
+                    provisional: false,
                     label: outcome.label,
                     complete: outcome.complete,
                     missing: outcome.missing,
@@ -390,6 +386,39 @@ impl CaptureController {
         {
             self.last = None;
         }
+    }
+
+    /// Records the early guess for one page of a still, from still processing
+    /// (where a hand hid the page), shown until full OCR's result for this or
+    /// a later still of the page arrives.
+    pub fn region_seen(&mut self, trigger_id: u64, side: PageSide, outcome: &PageOutcome) {
+        self.show(trigger_id, side, outcome, true);
+    }
+
+    /// Shows an outcome for its page while that page is in view (the still's
+    /// epoch), unless a newer still's, or a final, result is already shown.
+    fn show(&mut self, trigger_id: u64, side: PageSide, outcome: &PageOutcome, provisional: bool) {
+        if self.trigger_epochs.get(&trigger_id) != Some(&self.epoch) {
+            return;
+        }
+        let stale = self.shown.get(&side).is_some_and(|current| {
+            current.trigger_id > trigger_id
+                || (current.trigger_id == trigger_id && provisional && !current.provisional)
+        });
+        if stale {
+            return;
+        }
+        self.shown.insert(
+            side,
+            PageResult {
+                trigger_id,
+                provisional,
+                label: outcome.label.clone(),
+                complete: outcome.complete,
+                missing: outcome.missing.clone(),
+                where_missing: outcome.where_missing.clone(),
+            },
+        );
     }
 
     /// Marks a still as fully handled (processed, failed or abandoned).
@@ -1274,5 +1303,53 @@ mod tests {
             epochs.len(),
             "pages share an epoch: {epoch_of:?}"
         );
+    }
+
+    #[test]
+    fn the_early_guess_shows_at_once_and_full_results_replace_it() {
+        let mut controller = CaptureController::new(config());
+        let mut triggers = Vec::new();
+        for t in (0..700).step_by(66) {
+            if let Some(request) = controller.on_frame(&single(t, 1)).capture {
+                triggers.push(request.trigger_id);
+                controller.still_done(request.trigger_id);
+            }
+        }
+        let first = triggers[0];
+        let hand = PageOutcome {
+            label: Some("7".into()),
+            complete: false,
+            missing: vec![Quad::FULL],
+            where_missing: Some("left side".into()),
+        };
+        controller.region_seen(first, PageSide::Single, &hand);
+        let decision = controller.on_frame(&single(800, 1));
+        assert_eq!(
+            decision.regions[0].where_missing.as_deref(),
+            Some("left side")
+        );
+        assert!(matches!(
+            decision.regions[0].state,
+            RegionState::Partial { .. }
+        ));
+        // Full OCR of the same still: done.
+        controller.region_done(first, PageSide::Single, outcome(Some("7"), true));
+        assert!(matches!(
+            controller.on_frame(&single(866, 1)).regions[0].state,
+            RegionState::Accepted { .. }
+        ));
+        // A late early-guess for the same still never undoes the final result.
+        controller.region_seen(
+            first,
+            PageSide::Single,
+            &PageOutcome {
+                missing: vec![Quad::FULL],
+                ..PageOutcome::default()
+            },
+        );
+        assert!(matches!(
+            controller.on_frame(&single(932, 1)).regions[0].state,
+            RegionState::Accepted { .. }
+        ));
     }
 }

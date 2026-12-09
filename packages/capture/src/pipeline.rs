@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use bocr_ocr_models::{PageReading, QuickReading};
 use bocr_vision_models::{FrameMetrics, GrayImage, PageSide, PixelRect, ProcessedPage, Quad};
@@ -71,13 +72,14 @@ pub trait PageSink: Send + Sync {
         quick: Option<&QuickReading>,
     ) -> Result<ObservationId, String>;
 
-    /// Full OCR of a persisted page finished.
+    /// Full OCR of a persisted page finished (`timings`: where its time went).
     fn read(
         &self,
         trigger_id: u64,
         observation: ObservationId,
         page: &ProcessedPage,
         reading: PageReading,
+        timings: &StageTimings,
     );
 
     /// Something failed for a still (side = `None`: the whole still).
@@ -131,6 +133,25 @@ struct PageJob {
     trigger_id: u64,
     observation: ObservationId,
     page: ProcessedPage,
+    timings: StageTimings,
+    queued_at: Instant,
+}
+
+/// Where one page's time went, from still to full reading (milliseconds).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageTimings {
+    /// Cutting the pages out of the still (whole still).
+    pub vision_ms: u64,
+    /// The fast margin pass for this page.
+    pub quick_ms: u64,
+    /// Waiting for a free full-OCR worker.
+    pub queued_ms: u64,
+    /// Full OCR of this page.
+    pub full_ms: u64,
+}
+
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Running pipeline. Dropping it (or [`Pipeline::close`]) stops intake; queued
@@ -281,6 +302,7 @@ fn still_stage(
 ) {
     while let Ok(job) = stills.recv() {
         let _still = PendingGuard(pending.clone());
+        let started = Instant::now();
         let processed = match processor.process(&job.still, &job.regions) {
             Ok(pages) => pages,
             Err(message) => {
@@ -290,6 +312,7 @@ fn still_stage(
                 continue;
             }
         };
+        let vision_ms = elapsed_ms(started);
         if processed.is_empty() {
             sink.failed(
                 job.trigger_id,
@@ -298,6 +321,7 @@ fn still_stage(
             );
         }
         for page in processed {
+            let quick_started = Instant::now();
             let quick = match reader.quick(&page.ocr_input, page.estimated_ppi) {
                 Ok(quick) => Some(quick),
                 Err(message) => {
@@ -305,6 +329,7 @@ fn still_stage(
                     None
                 }
             };
+            let quick_ms = elapsed_ms(quick_started);
             match sink.captured(job.trigger_id, &page, quick.as_ref()) {
                 Ok(observation) => {
                     pending.fetch_add(1, Ordering::SeqCst);
@@ -312,6 +337,12 @@ fn still_stage(
                         trigger_id: job.trigger_id,
                         observation,
                         page,
+                        timings: StageTimings {
+                            vision_ms,
+                            quick_ms,
+                            ..StageTimings::default()
+                        },
+                        queued_at: Instant::now(),
                     };
                     // Blocks when OCR is behind: natural backpressure on stills.
                     if pages.send(page_job).is_err() {
@@ -339,13 +370,24 @@ fn full_stage(
         };
         let Ok(job) = job else { return };
         let _page = PendingGuard(pending.clone());
-        match reader.full(
+        let mut timings = job.timings;
+        timings.queued_ms = elapsed_ms(job.queued_at);
+        let started = Instant::now();
+        let result = reader.full(
             &job.page.ocr_input,
             job.page.estimated_ppi,
             &job.page.metrics,
             &job.page.occluded,
-        ) {
-            Ok(reading) => sink.read(job.trigger_id, job.observation, &job.page, reading),
+        );
+        timings.full_ms = elapsed_ms(started);
+        match result {
+            Ok(reading) => sink.read(
+                job.trigger_id,
+                job.observation,
+                &job.page,
+                reading,
+                &timings,
+            ),
             Err(message) => {
                 log::warn!(
                     "capture.full_failed observation={} {message}",
@@ -502,6 +544,7 @@ mod tests {
             observation: ObservationId,
             _page: &ProcessedPage,
             reading: PageReading,
+            _timings: &StageTimings,
         ) {
             self.push(format!(
                 "read {trigger_id} {observation} {:?}",

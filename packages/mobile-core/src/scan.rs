@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bocr_capture::{
     CaptureConfig, CaptureController, PageOutcome, PageProcessor, PageReader, PageSink, Pipeline,
-    PipelineConfig, PipelineError, RegionFeedback, StillJob,
+    PipelineConfig, PipelineError, RegionFeedback, StageTimings, StillJob,
 };
 use bocr_library_models::{BookId, NewObservation, ScanSession as SessionRecord};
 use bocr_ocr::OcrPool;
@@ -195,6 +195,66 @@ impl SessionState {
         }
     }
 
+    /// Logs where a page's time went and records its reading (diagnostics).
+    fn record_reading(
+        &self,
+        trigger_id: u64,
+        observation: ObservationId,
+        page: &ProcessedPage,
+        reading: &PageReading,
+        timings: &StageTimings,
+    ) {
+        log::info!(
+            "scan.timing trigger={trigger_id} side={:?} vision_ms={} quick_ms={} queued_ms={} full_ms={}",
+            page.side,
+            timings.vision_ms,
+            timings.quick_ms,
+            timings.queued_ms,
+            timings.full_ms
+        );
+        if let Some(recorder) = &self.recorder {
+            recorder.reading(trigger_id, observation, page.side, reading, timings);
+        }
+    }
+
+    /// Tells the scan screen what this photo got, right after the page is cut
+    /// out (about a second, long before full OCR): if a hand covered part of
+    /// the page, that part is shaded and the user is told to move the hand
+    /// there. Full OCR then replaces it with the page's real coverage.
+    fn early_guidance(&self, trigger_id: u64, page: &ProcessedPage, label: Option<PageLabel>) {
+        let (w, h) = (page.gray.width.max(1), page.gray.height.max(1));
+        #[allow(clippy::cast_precision_loss)] // image sizes are small
+        let missing: Vec<Quad> = page
+            .occluded
+            .iter()
+            .map(|rect| {
+                rect_quad(&bocr_ordering_models::NormRect {
+                    x0: rect.left as f32 / w as f32,
+                    y0: rect.top as f32 / h as f32,
+                    x1: rect.right as f32 / w as f32,
+                    y1: rect.bottom as f32 / h as f32,
+                })
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let where_missing = hidden_side(&missing);
+        self.controller
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .region_seen(
+                trigger_id,
+                page.side,
+                &PageOutcome {
+                    label: label.map(|label| label.to_string()),
+                    complete: false,
+                    missing,
+                    where_missing,
+                },
+            );
+    }
+
     /// Writes the session's diagnostics outcome (after all OCR is done).
     fn complete_diagnostics(&self) {
         let Some(recorder) = &self.recorder else {
@@ -310,6 +370,7 @@ impl PageSink for SessionState {
         if let Some(recorder) = &self.recorder {
             recorder.page_images(trigger_id, page);
         }
+        self.early_guidance(trigger_id, page, label);
         Ok(stored.id)
     }
 
@@ -319,12 +380,11 @@ impl PageSink for SessionState {
         observation: ObservationId,
         page: &ProcessedPage,
         reading: PageReading,
+        timings: &StageTimings,
     ) {
         let grade = reading.quality.grade;
         let issues = reading.quality.issues.clone();
-        if let Some(recorder) = &self.recorder {
-            recorder.reading(trigger_id, observation, page.side, &reading);
-        }
+        self.record_reading(trigger_id, observation, page, &reading, timings);
         if let Err(error) = self
             .shared
             .block_on(self.shared.library.set_reading(observation, &reading))
@@ -932,6 +992,24 @@ fn session_pages(
         });
     }
     (pages, book)
+}
+
+/// Where on the page the hidden areas mostly are, in words ("left side").
+fn hidden_side(areas: &[Quad]) -> Option<String> {
+    let mut weights = [0.0_f32; 4]; // left, right, top, bottom
+    for area in areas {
+        let [tl, tr, br, _] = area.corners;
+        let size = (tr.x - tl.x).max(0.0) * (br.y - tr.y).max(0.0);
+        let (cx, cy) = (f32::midpoint(tl.x, tr.x), f32::midpoint(tr.y, br.y));
+        let (horizontal, vertical) = (usize::from(cx >= 0.5), 2 + usize::from(cy >= 0.5));
+        weights[horizontal] = size.mul_add((cx - 0.5).abs(), weights[horizontal]);
+        weights[vertical] = size.mul_add((cy - 0.5).abs(), weights[vertical]);
+    }
+    let (index, weight) = weights
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    (*weight > 0.0).then(|| ["left side", "right side", "top", "bottom"][index].to_string())
 }
 
 /// A rectangle normalized to a page image as a quad (corners TL, TR, BR, BL).

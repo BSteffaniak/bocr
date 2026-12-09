@@ -41,6 +41,9 @@ interface FrameSink {
     fun stillFailed(triggerId: ULong, message: String)
 
     fun stillInFlightChanged(inFlight: Boolean)
+
+    /** The camera has taken a photo (before it is read): tell the user at once. */
+    fun stillTaken()
 }
 
 enum class StillFormat { Luma, Jpeg }
@@ -243,6 +246,7 @@ class ScanCamera(private val context: Context, private val sink: FrameSink) {
         // CameraX plays no shutter sound for in-memory captures; we never add one.
         capture.takePicture(stillExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
+                sink.stillTaken()
                 try {
                     submit(triggerId, image)
                 } catch (error: Exception) {

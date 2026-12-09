@@ -60,6 +60,8 @@ data class ScanState(
     val chips: List<ScanChip> = emptyList(),
     val torch: Boolean = false,
     val captured: Int = 0,
+    /** Counts photos taken; each change flashes the preview. */
+    val shots: Int = 0,
 ) {
     val currentTarget: String? get() = targets.getOrNull(targetIndex)
 }
@@ -288,7 +290,6 @@ class ScanViewModel(
         val active = session ?: return
         try {
             active.submitStill(triggerId, luma, width.toUInt(), height.toUInt(), rowStride.toUInt(), rotation)
-            haptic(VibrationEffect.EFFECT_CLICK)
         } catch (error: Exception) {
             submitFailed(triggerId, error)
         }
@@ -298,7 +299,6 @@ class ScanViewModel(
         val active = session ?: return
         try {
             active.submitStillJpeg(triggerId, jpeg, rotation)
-            haptic(VibrationEffect.EFFECT_CLICK)
         } catch (error: Exception) {
             submitFailed(triggerId, error)
         }
@@ -317,6 +317,12 @@ class ScanViewModel(
     override fun stillFailed(triggerId: ULong, message: String) {
         Log.w(TAG, "scan.still_failed trigger=$triggerId message=$message")
         chip("Capture failed: $message", ChipTone.Error)
+    }
+
+    override fun stillTaken() {
+        haptic(VibrationEffect.EFFECT_CLICK)
+        _state.update { it.copy(shots = it.shots + 1) }
+        chip("Got it ✓", ChipTone.Good)
     }
 
     override fun stillInFlightChanged(inFlight: Boolean) {
