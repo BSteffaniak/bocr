@@ -95,6 +95,17 @@ pub struct CaptureConfig {
     /// hand-on-page shots were 0.08-0.35; stray shots of the floor or a desk
     /// mistaken for a page were 0.57-0.69.
     pub max_capture_occlusion: f32,
+    /// Once the session has captured pages, a region darker than this
+    /// fraction of their paper brightness is not a page (the table seen while
+    /// turning one: ~0.55 of the paper on real sessions).
+    pub min_paper_brightness: f32,
+    /// Before any page is known, regions darker than this (0-255) are not
+    /// photographed automatically.
+    pub min_brightness_unknown: f32,
+    /// Before any page is known, regions more covered than this are not
+    /// photographed automatically (real first shots: 0.14-0.30; the floor at
+    /// the start of a session: 0.42-0.69).
+    pub max_occlusion_unknown: f32,
 }
 
 impl Default for CaptureConfig {
@@ -118,10 +129,13 @@ impl Default for CaptureConfig {
             pan_fraction: 0.2,
             no_text_ms: 300,
             max_capture_occlusion: 0.5,
+            min_paper_brightness: 0.75,
+            min_brightness_unknown: 90.0,
+            max_occlusion_unknown: 0.35,
             max_retries: 2,
             still_timeout_ms: 8_000,
             max_pending_stills: 2,
-            min_text_density: 0.03,
+            min_text_density: 0.12,
         }
     }
 }
@@ -270,6 +284,9 @@ pub struct CaptureController {
     shown: BTreeMap<PageSide, PageResult>,
     /// Pages waiting for full OCR (see [`Self::set_backlog`]).
     backlog: usize,
+    /// Brightness of the regions captured so far (recent), to tell paper
+    /// from a table.
+    paper: Vec<f32>,
 }
 
 /// Hamming distance between two 64-bit fingerprints.
@@ -339,6 +356,7 @@ impl CaptureController {
             trigger_epochs: BTreeMap::new(),
             shown: BTreeMap::new(),
             backlog: 0,
+            paper: Vec::new(),
         }
     }
 
@@ -565,6 +583,17 @@ impl CaptureController {
         }
     }
 
+    /// Median brightness of the page regions captured recently, once there
+    /// are a few.
+    fn paper_brightness(&self) -> Option<f32> {
+        if self.paper.len() < 2 {
+            return None;
+        }
+        let mut values = self.paper.clone();
+        values.sort_by(f32::total_cmp);
+        Some(values[values.len() / 2])
+    }
+
     /// Whether the last still of this (unmoved) view should be re-shot.
     fn retry_due(&self, now: u64) -> bool {
         self.last.as_ref().is_some_and(|last| {
@@ -603,10 +632,17 @@ impl CaptureController {
             .regions
             .iter()
             .any(|region| blocking_hint(region).is_some());
-        // Worth a photo: some text in view that is not mostly hidden.
+        // Worth a photo: a page, i.e. text that is not mostly hidden, on
+        // paper as bright as the pages captured so far.
+        let paper = self.paper_brightness();
         let has_text = analysis.regions.iter().any(|region| {
             region.metrics.text_density >= self.config.min_text_density
                 && region.metrics.occlusion <= self.config.max_capture_occlusion
+                && paper.map_or(
+                    region.metrics.brightness >= self.config.min_brightness_unknown
+                        && region.metrics.occlusion <= self.config.max_occlusion_unknown,
+                    |paper| region.metrics.brightness >= paper * self.config.min_paper_brightness,
+                )
         });
         let settled = steady && steady_for >= self.config.settle_ms && !blocked && has_text;
         let retry = !moved && self.retry_due(now);
@@ -718,6 +754,16 @@ impl CaptureController {
         self.displacement = (0.0, 0.0);
         self.changed = 0.0;
         self.trigger_epochs.insert(trigger_id, self.epoch);
+        // Learn what paper looks like from automatic captures of text.
+        if !manual {
+            for region in &analysis.regions {
+                if region.metrics.text_density >= 2.0 * self.config.min_text_density {
+                    self.paper.push(region.metrics.brightness);
+                }
+            }
+            let excess = self.paper.len().saturating_sub(16);
+            self.paper.drain(..excess);
+        }
         while self.trigger_epochs.len() > 64 {
             self.trigger_epochs.pop_first();
         }
@@ -743,6 +789,8 @@ mod tests {
             metrics: FrameMetrics {
                 text_density: 0.4,
                 sharpness: 3000.0,
+                // Real pages measured 180-212.
+                brightness: 200.0,
                 ..FrameMetrics::default()
             },
             fingerprint,
@@ -1379,5 +1427,90 @@ mod tests {
             analysis
         };
         assert_eq!(run(&mut controller, 1_500, 2_300, partly, true).len(), 1);
+    }
+
+    #[test]
+    fn the_table_seen_while_turning_a_page_is_not_photographed() {
+        let mut controller = CaptureController::new(config());
+        let page = |t: u64| {
+            let mut analysis = single(t, 1);
+            analysis.regions[0].metrics.brightness = 200.0;
+            analysis
+        };
+        // Two pages captured: paper is ~200.
+        run(&mut controller, 0, 700, page, true);
+        run(&mut controller, 700, 1_000, |t| moving(page(t), 60.0), true);
+        run(
+            &mut controller,
+            1_000,
+            1_700,
+            |t| {
+                let mut analysis = page(t);
+                analysis.regions[0].fingerprint = 2;
+                analysis
+            },
+            true,
+        );
+        // Panning over the table: darker, with some texture.
+        let table = |t: u64| {
+            let mut analysis = single(t, 9);
+            analysis.regions[0].metrics.brightness = 110.0;
+            analysis.regions[0].metrics.text_density = 0.5;
+            analysis
+        };
+        run(
+            &mut controller,
+            1_700,
+            2_000,
+            |t| moving(table(t), 60.0),
+            true,
+        );
+        assert_eq!(
+            run(&mut controller, 2_000, 3_500, table, true),
+            Vec::<u64>::new()
+        );
+    }
+
+    /// Replays the live frames of the user's sessions: every photo the
+    /// controller takes now must be of a page (text on paper), and pages are
+    /// still photographed.
+    #[test]
+    #[ignore = "needs local recorded fixtures"]
+    fn recorded_sessions_only_photograph_pages() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/recorded/marriage-family-life");
+        for session in ["session-3", "session-4", "session-5"] {
+            let Ok(frames) = std::fs::read_to_string(root.join(session).join("frames.jsonl"))
+            else {
+                continue;
+            };
+            let mut controller = CaptureController::new(CaptureConfig::default());
+            let (mut pages, mut strays) = (0, Vec::new());
+            for line in frames.lines() {
+                let record: serde_json::Value = serde_json::from_str(line).expect("frame");
+                let analysis: FrameAnalysis =
+                    serde_json::from_value(record["analysis"].clone()).expect("analysis");
+                if let Some(request) = controller.on_frame(&analysis).capture {
+                    controller.still_done(request.trigger_id);
+                    // A page: real text on paper. Pages measured density
+                    // >= 0.49 and brightness 126-212 (shaded by a hand in
+                    // dimmer light); the table 0.03-0.52 and 105-112.
+                    let page = analysis.regions.iter().any(|region| {
+                        region.metrics.text_density >= 0.3 && region.metrics.brightness >= 120.0
+                    });
+                    if page {
+                        pages += 1;
+                    } else {
+                        strays.push(analysis.timestamp_ms);
+                    }
+                }
+            }
+            eprintln!("{session}: {pages} page photos, stray {strays:?}");
+            assert!(
+                strays.is_empty(),
+                "{session}: photos of no page at {strays:?}"
+            );
+            assert!(pages >= 8, "{session}: only {pages} page photos");
+        }
     }
 }
