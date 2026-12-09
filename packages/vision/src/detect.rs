@@ -13,6 +13,7 @@
 use bocr_vision_models::{GrayImage, PageSide, Point, Quad};
 
 use crate::analyzer::AnalyzerConfig;
+use crate::edges::{Side, cut_lines, uncut};
 use crate::gutter::{MainSide, Split, find_split};
 use crate::imaging::{
     Component, Homography, Labels, dilate, downscale, erode, histogram, label_components, otsu,
@@ -77,7 +78,17 @@ pub fn to_pixels(quad: &Quad, image: &GrayImage) -> Corners {
     quad.corners.map(|p| (p.x * w, p.y * h))
 }
 
+/// Detects the pages of an analysis-size image; no side of a region cuts through text.
 pub fn detect_small(small: &GrayImage, config: &AnalyzerConfig) -> PixelDetection {
+    let mut detection = split_outline(small, config);
+    for (_, corners) in &mut detection.regions {
+        *corners = uncut(small, corners);
+    }
+    detection
+}
+
+/// The page outline, split at a gutter when one is found.
+fn split_outline(small: &GrayImage, config: &AnalyzerConfig) -> PixelDetection {
     let (outer, merged) = outline_at_half_resolution(small, config)
         .unwrap_or_else(|| (text_block_outline(small), false));
     let single = || PixelDetection {
@@ -527,4 +538,18 @@ fn find_gutter(rect: &GrayImage, config: &AnalyzerConfig) -> Option<(f32, f32)> 
     let (top, bottom) = (per_half(0), per_half(1));
     let width = rw as f32;
     Some(((top + 0.5) / width, (bottom + 0.5) / width))
+}
+
+/// Number of text lines whose letters are cut off by the left and the right side of `quad`.
+///
+/// `quad` is normalized to `image`; measured at analysis resolution. Printed letters straddling
+/// a side mean the region clips the start or end of those lines.
+#[must_use]
+pub fn cut_text_lines(image: &GrayImage, quad: &Quad) -> (usize, usize) {
+    let small = downscale(image, AnalyzerConfig::default().analysis_width);
+    let corners = to_pixels(quad, &small);
+    (
+        cut_lines(&small, &corners, Side::Left),
+        cut_lines(&small, &corners, Side::Right),
+    )
 }

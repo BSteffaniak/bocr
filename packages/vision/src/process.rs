@@ -14,7 +14,8 @@ use bocr_vision_models::{FrameMetrics, GrayImage, PageSide, PixelRect, Processed
 use crate::VisionError;
 use crate::analyzer::AnalyzerConfig;
 use crate::clip::text_clipped;
-use crate::detect::{detect_pages, to_pixels};
+use crate::detect::{detect_pages, normalize, to_pixels};
+use crate::edges::uncut;
 use crate::imaging::{downscale, quad_size, warp_quad};
 use crate::metrics::region_metrics;
 use crate::occlusion::{OCCLUSION_WIDTH, find_occluders};
@@ -72,7 +73,10 @@ impl Default for ProcessConfig {
 /// Cuts each region out of a full-resolution still, perspective-rectifies it and cleans it
 /// for OCR.
 ///
-/// When `regions` is empty, pages are detected on the still itself. Each Leptonica step that
+/// When `regions` is empty, pages are detected on the still itself. A given region whose left
+/// or right side cuts through the first or last letters of the lines (it was chosen on a
+/// preview, and the camera moved a little before the still) has that side moved into the
+/// text-free gap next to them; `ProcessedPage::quad` is the region actually cut out. Each Leptonica step that
 /// fails is logged and skipped (the previous image is kept), so one bad step never loses the
 /// page. `gray` is the rectified, deskewed and dewarped page; `ocr_input` is derived from it
 /// photometrically only (background normalization, optional Sauvola binarization), so both
@@ -90,15 +94,24 @@ pub fn process_still(
     regions: &[(PageSide, Quad)],
     config: &ProcessConfig,
 ) -> Result<Vec<ProcessedPage>, VisionError> {
-    let detected;
-    let regions = if regions.is_empty() {
-        detected = detect_pages(still).regions;
-        detected.as_slice()
-    } else {
-        regions
-    };
-    // Text clipping is judged at analysis resolution, like the live analyzer does.
+    // Text clipping and cut letters are judged at analysis resolution, like the live
+    // analyzer does.
     let small = downscale(still, AnalyzerConfig::default().analysis_width);
+    let regions: Vec<(PageSide, Quad)> = if regions.is_empty() {
+        detect_pages(still).regions
+    } else {
+        // Regions chosen on a preview may cut the first or last letters of the lines at the
+        // gutter: such sides are moved out into the gap.
+        regions
+            .iter()
+            .map(|(side, quad)| {
+                (
+                    *side,
+                    normalize(&uncut(&small, &to_pixels(quad, &small)), &small),
+                )
+            })
+            .collect()
+    };
     regions
         .iter()
         .map(|(side, quad)| process_region(still, &small, *side, quad, config))

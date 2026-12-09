@@ -116,8 +116,13 @@ pub fn smooth(values: &[f32], radius: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Neighbour text narrower than this fraction of the main text block is dropped.
-pub const MIN_NEIGHBOUR_TEXT: f32 = 0.3;
+/// Neighbour text narrower than this fraction of the main text block is dropped: only a
+/// substantial page is kept (a strip of a few words per line reads as garbage).
+pub const MIN_NEIGHBOUR_TEXT: f32 = 0.65;
+
+/// A full-height text-free gap at least this wide (fraction of the outline width) between two
+/// text blocks is a gutter without further evidence.
+const MIN_WIDE_GAP: f32 = 0.03;
 
 /// Text lines on the two sides of a gap correlate less than this when they belong to two
 /// different pages.
@@ -463,7 +468,11 @@ pub fn find_split(rect: &GrayImage, min_shading: f32) -> Option<Split> {
         let (top, bottom, depth, other_text, main_width) = if let Some((l, lo, hi)) = widest {
             let shading = shading_near(&columns, lo, hi, l.shear);
             let correlation = line_correlation(&columns, lo, hi, l.shear);
-            if shading < min_shading && correlation > MAX_LINE_CORRELATION {
+            // Inside one single-column page no text-free gap runs the full height, so a wide
+            // one is a gutter even when the spine is barely shaded and the lines happen to
+            // align with the neighbour's.
+            let wide = (hi - lo) as f32 >= MIN_WIDE_GAP * w as f32;
+            if !wide && shading < min_shading && correlation > MAX_LINE_CORRELATION {
                 continue;
             }
             let center = (lo + hi) as f32 / 2.0;

@@ -41,10 +41,12 @@ pub struct AnalyzerConfig {
     pub max_measured_shift: usize,
     /// [`CaptureHint::HoldStill`] when the region has text and its contrast-normalized
     /// sharpness (variance of the Laplacian over the text area at analysis resolution, scaled
-    /// to a reference ink/paper contrast) is below this (default 600). Only gross blur: the
-    /// capture controller additionally waits for the sharpest frame of a steady view, and the
-    /// still is focused separately. Synthetic print: sharp ~4600, 7 px box blur ~1200, 9 px
-    /// ~800.
+    /// to a reference ink/paper contrast) is below this (default 120). Only gross blur: on
+    /// real previews sharpness depends on text size and zoom far more than on focus (steady
+    /// frames of two recorded sessions: p1 150-205, p10 ~460, median 730-2250; moving frames:
+    /// p10 67-94, median 330-570), so motion comes from the measured shift; the capture
+    /// controller waits for the sharpest frame of a steady view, and the still is focused
+    /// separately. Synthetic print: sharp ~4600, 7 px box blur ~1200, 9 px ~800.
     pub min_sharpness: f32,
     /// [`CaptureHint::ReduceGlare`] when more than this fraction of the region is clipped
     /// highlights `>= 250` (default 0.03). Advice only: other shots fill in the text.
@@ -79,7 +81,7 @@ impl Default for AnalyzerConfig {
             gutter_min_shading: 10.0,
             max_shift_px: 8.0,
             max_measured_shift: 16,
-            min_sharpness: 600.0,
+            min_sharpness: 120.0,
             max_glare_fraction: 0.03,
             min_brightness: 50.0,
             max_occlusion: 0.05,

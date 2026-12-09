@@ -6,8 +6,8 @@ mod support;
 
 use bocr_vision::models::{CaptureHint, FrameAnalysis, GrayImage, PageSide, Quad};
 use bocr_vision::{
-    AnalyzerConfig, FrameAnalyzer, ProcessConfig, decode_image, detect_pages, downscale,
-    encode_jpeg, hamming, process_still,
+    AnalyzerConfig, FrameAnalyzer, ProcessConfig, cut_text_lines, decode_image, detect_pages,
+    downscale, encode_jpeg, hamming, process_still,
 };
 use support::{
     Finger, PORTRAIT, PORTRAIT_PAGE, SINGLE_QUAD, SPREAD_QUAD, Scene, neighbour, scaled, shifted,
@@ -134,10 +134,27 @@ fn detect_pages_matches_analyzer() {
 }
 
 #[test]
-fn blur_asks_to_hold_still() {
+fn blur_asks_to_hold_still_only_when_gross() {
+    // Sharpness on real previews depends on text size and zoom far more than on focus, so
+    // moderate blur is no reason to hold still (motion is measured separately) ...
+    for blur in [2, 4, 5] {
+        let mut scene = clean_single();
+        scene.blur = blur;
+        let hints = hints(&scene.render());
+        assert!(
+            !hints.contains(&CaptureHint::HoldStill),
+            "blur {blur}: {hints:?}"
+        );
+    }
+    // ... gross blur below `min_sharpness` is.
     let mut scene = clean_single();
     scene.blur = 5;
-    assert!(hints(&scene.render()).contains(&CaptureHint::HoldStill));
+    let config = AnalyzerConfig {
+        min_sharpness: 1000.0,
+        ..AnalyzerConfig::default()
+    };
+    let analysis = FrameAnalyzer::new(config).analyze(&scene.render(), 0);
+    assert!(analysis.regions[0].hints.contains(&CaptureHint::HoldStill));
 }
 
 #[test]
@@ -441,6 +458,60 @@ fn partial_neighbour_page_is_cut_off_and_dropped() {
 }
 
 #[test]
+fn neighbour_strip_with_a_third_of_its_text_is_dropped() {
+    // 40% of the previous page is visible: its line ends are a strip of a few words per line,
+    // which reads as garbage; only the framed page is a region.
+    let main = [
+        (160.0, 300.0),
+        (560.0, 306.0),
+        (570.0, 860.0),
+        (150.0, 854.0),
+    ];
+    let frame = neighbour_scene(main, 41, true, false).render();
+    let analysis = analyze(&frame);
+    assert!(!analysis.is_spread, "{analysis:#?}");
+    assert_eq!(analysis.regions.len(), 1, "{analysis:#?}");
+    assert_gutter(&analysis.regions[0].quad, main, true, "main region");
+    let detection = detect_pages(&frame);
+    assert!(!detection.is_spread, "{detection:?}");
+}
+
+#[test]
+fn region_cutting_the_first_letters_is_moved_into_the_gutter_gap() {
+    // A region whose gutter side runs through the first letters of every line (the preview it
+    // was chosen on moved a little before the still): the still is cut in the gap instead.
+    let frame = neighbour_scene(PORTRAIT_PAGE, 33, true, false).render();
+    let [tl, tr, br, bl] = PORTRAIT_PAGE;
+    let inside =
+        |a: (f32, f32), b: (f32, f32)| (a.0 + (b.0 - a.0) * 0.115, a.1 + (b.1 - a.1) * 0.115);
+    let cutting = [inside(tl, tr), tr, br, inside(bl, br)];
+    let region = given_region(cutting, PORTRAIT.0, PORTRAIT.1);
+    let (before, _) = cut_text_lines(&frame, &region[0].1);
+    assert!(before >= 10, "the test region must cut letters: {before}");
+    let config = ProcessConfig {
+        dewarp: false,
+        ..ProcessConfig::default()
+    };
+    let pages = process_still(&frame, &region, &config).expect("process");
+    let quad = pages[0].quad;
+    let (after, _) = cut_text_lines(&frame, &quad);
+    assert_eq!(after, 0, "{quad:?}");
+    // The side lies in the gutter gap: left of the main text (u = 0.1), right of the
+    // neighbour's text (ending 0.1 of a page left of the gutter).
+    let w = PORTRAIT.0 as f32;
+    let width = (tr.0 - tl.0) / w;
+    for (corner, gutter) in [(quad.corners[0], tl.0 / w), (quad.corners[3], bl.0 / w)] {
+        assert!(
+            corner.x < gutter + 0.09 * width && corner.x > gutter - 0.09 * width,
+            "{quad:?}"
+        );
+    }
+    // The live analyzer never cuts letters at the gutter either.
+    let analysis = analyze(&frame);
+    assert_eq!(cut_text_lines(&frame, &analysis.regions[0].quad), (0, 0));
+}
+
+#[test]
 fn wide_neighbour_page_with_text_is_kept_as_its_own_region() {
     // The framed page sits right of centre; half of the previous page shows on the left.
     let main = [
@@ -702,7 +773,7 @@ fn analyze_timing_1280x720() {
 fn print_scene_metrics() {
     let mut scenes: Vec<(&str, Scene)> =
         vec![("clean", clean_single()), ("spread", clean_spread())];
-    for blur in [1, 2, 3, 4] {
+    for blur in [1, 2, 3, 4, 6, 12] {
         let mut s = clean_single();
         s.blur = blur;
         scenes.push(("blur", s));

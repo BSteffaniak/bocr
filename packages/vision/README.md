@@ -24,6 +24,16 @@ Live page detection, quality scoring and page image cleanup for bocr.
   The largest component is kept, together with a second page-sized component when it sits beside
   it (a gutter can split the paper mask). Corners come from the diagonal extremes of the
   boundary, refined by fitting a total-least-squares line to each side.
+* **Sides never cut letters** (`edges.rs`): every region of `detect_pages` / the analyzer, and
+  every region given to `process_still` (re-checked on the still, as the camera moves between
+  preview and still), is examined in a band across its left and right side (30% of the width
+  each way, 4 horizontal bands). Printed text components (on paper, away from the top and bottom
+  5%) straddling the side are cut letters. Per band the side moves into the gutter gap just
+  behind a few letters (it cut the neighbour's line ends), else outwards over the cut text into
+  the middle of the next gap (or just past the text when only paper or background follows),
+  else inwards into a gutter-wide gap. A side moves when two bands agree, or one band with at
+  least 3 cut lines needs an outward move; a cut only in the lower (upper) half pivots the side
+  on its top (bottom). `cut_text_lines(image, quad)` counts the cut lines of a region side.
 * **Text-block fallback**: used when there is no page-sized bright region, or when the paper fills
   the whole frame. The region is the padded 2nd–98th percentile bounding box of text-like
   components. Without text, the frame inset by 2% is used.
@@ -35,12 +45,13 @@ Live page detection, quality scoring and page image cleanup for bocr.
     gutter is often slanted) and the shear opening the widest text-free gap between the main
     text block (largest text mass) and another block is used. The gap counts as a gutter when
     the paper is shaded at least 10 levels near it, or when the text rows on both sides do not
-    correlate (> 0.3 means lines continue across, i.e. one page).
+    correlate (> 0.3 means lines continue across, i.e. one page), or when the gap is at least
+    3% of the outline wide (no full-height gap exists inside a single-column page).
   * Blank neighbour: in the margin between the main text block and the outline edge, the paper
     column that is darkest relative to both sides (10 levels below the main page's paper, 3
     below the far side) in each band; a line is fitted through the bands that agree.
   * The main page is cut at the gutter. The neighbour becomes a region of its own (`Left` and
-    `Right`, `is_spread`) only when its visible text is at least 30% as wide as the main text
+    `Right`, `is_spread`) only when its visible text is at least 65% as wide as the main text
     block; otherwise it is dropped. A real spread is the case where both sides hold a full page.
   * Without enough text, the old central check is used: outline aspect between 1.15 and 2.2 (or
     two merged paper components) and a brightness valley or text-free band in 38–62% of the
@@ -58,7 +69,10 @@ Live page detection, quality scoring and page image cleanup for bocr.
   * `motion`: mean absolute difference from the previous downscaled frame inside the region's
     bounding box.
 * **Hints** (thresholds are in `AnalyzerConfig`):
-  * `HoldStill`: motion above 6, or sharpness below 1000 when there is text.
+  * `HoldStill`: camera shift above 8 frame px, or sharpness below 120 when there is text
+    (gross blur only: on real previews sharpness tracks text size and zoom, not focus; steady
+    frames of two recorded sessions fall below 120 in 0.6-0.7% of cases, below the old 600 in
+    14-30%).
   * `ReduceGlare`: glare above 1%.
   * `MoveBack` (`clipped`): the page's *text* runs off the frame: at least 5 printed components
     (darker than 72% of their surroundings, text-sized) within 1.5% of a frame border, inside the

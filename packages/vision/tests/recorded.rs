@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 
 use bocr_vision::models::{CaptureHint, GrayImage, PageSide, Point, ProcessedPage, Quad};
 use bocr_vision::{
-    FrameAnalyzer, ProcessConfig, decode_image, detect_pages, downscale, process_still,
+    AnalyzerConfig, FrameAnalyzer, ProcessConfig, cut_text_lines, decode_image, detect_pages,
+    downscale, process_still,
 };
 
 /// Which side of the framed page the neighbouring page (and so the gutter) lies on.
@@ -90,8 +91,13 @@ const fn shot(id: u32, gutter: Gutter, top: f32, bottom: f32, hand: &'static [(f
 const TOLERANCE: f32 = 0.025;
 
 fn session() -> Option<PathBuf> {
+    session_named("session-1")
+}
+
+fn session_named(name: &str) -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/recorded/marriage-family-life/session-1");
+        .join("../../fixtures/recorded/marriage-family-life")
+        .join(name);
     if dir.is_dir() {
         Some(dir)
     } else {
@@ -347,5 +353,184 @@ fn shading_along_the_gutter_is_not_masked_in_recorded_regions() {
                 page.occluded
             );
         }
+    }
+}
+
+/// Captures of session 3 (hand-on-page flow, Pixel 7a): `preview-N.jpg` is the 360x640
+/// analysis frame that triggered still N.
+const SESSION_3: std::ops::RangeInclusive<u32> = 1..=24;
+
+/// Session 1 stills (no previews recorded: the preview is the still downscaled).
+const SESSION_1: [u32; 19] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20,
+];
+
+/// Lines a region side may still touch: a hand's edge or a curled corner can straddle a side
+/// without any letters being lost.
+const MAX_CUT_LINES: usize = 3;
+
+fn recorded_preview(dir: &Path, id: u32, still: &GrayImage) -> GrayImage {
+    std::fs::read(dir.join(format!("preview-{id}.jpg"))).map_or_else(
+        |_| preview(still),
+        |bytes| decode_image(&bytes).expect("decode preview"),
+    )
+}
+
+/// Cut lines on the region sides that are not the frame border (where text running off the
+/// frame is the photo's limit, not the region's).
+fn inner_cuts(still: &GrayImage, quad: &Quad) -> usize {
+    let (left, right) = cut_text_lines(still, quad);
+    let [tl, tr, br, bl] = quad.corners;
+    let at_border = |a: f32, b: f32| (a <= 0.02 && b <= 0.02) || (a >= 0.98 && b >= 0.98);
+    let left = if at_border(tl.x, bl.x) { 0 } else { left };
+    let right = if at_border(tr.x, br.x) { 0 } else { right };
+    left.max(right)
+}
+
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn regions_never_cut_the_letters_at_the_gutter() {
+    let fast = ProcessConfig {
+        dewarp: false,
+        deskew: false,
+        background_normalize: false,
+        ..ProcessConfig::default()
+    };
+    for (name, ids) in [
+        ("session-1", SESSION_1.to_vec()),
+        ("session-3", SESSION_3.collect::<Vec<_>>()),
+    ] {
+        let Some(dir) = session_named(name) else {
+            continue;
+        };
+        for id in ids {
+            let still = still(&dir, id);
+            let recorded: Vec<usize> = recorded_request(&dir, id)
+                .iter()
+                .map(|(_, q)| inner_cuts(&still, q))
+                .collect();
+            // Live: the analyzer on the preview, then the still cut with its regions.
+            let frame = recorded_preview(&dir, id, &still);
+            let analysis = FrameAnalyzer::default().analyze(&frame, 0);
+            let regions: Vec<(PageSide, Quad)> =
+                analysis.regions.iter().map(|r| (r.side, r.quad)).collect();
+            let pages = process_still(&still, &regions, &fast).expect("process");
+            let live: Vec<usize> = pages.iter().map(|p| inner_cuts(&still, &p.quad)).collect();
+            let detected: Vec<usize> = detect_pages(&still)
+                .regions
+                .iter()
+                .map(|(_, q)| inner_cuts(&still, q))
+                .collect();
+            println!(
+                "{name} capture {id}: cut lines recorded request {recorded:?} -> live {live:?}, \
+                 detect_pages {detected:?}"
+            );
+            for cuts in live.iter().chain(&detected) {
+                assert!(
+                    *cuts <= MAX_CUT_LINES,
+                    "{name} capture {id}: {cuts} lines cut"
+                );
+            }
+        }
+    }
+    // The capture reported cut: "vomen", "usbands", "emain" on every line of page 7.
+    if let Some(dir) = session_named("session-3") {
+        let still = still(&dir, 11);
+        assert!(inner_cuts(&still, &recorded_request(&dir, 11)[0].1) >= 10);
+    }
+}
+
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn narrow_neighbour_strips_are_not_pages() {
+    // Captures 18-20 of session 3: page 8 under a hand and a ~25% strip of page 9, which the
+    // old analyzer kept as a "Right" page (read as a junk page 9).
+    let Some(dir) = session_named("session-3") else {
+        return;
+    };
+    for id in [18, 19, 20] {
+        let still = still(&dir, id);
+        let analysis = FrameAnalyzer::default().analyze(&recorded_preview(&dir, id, &still), 0);
+        assert!(!analysis.is_spread, "capture {id}: {analysis:#?}");
+        assert_eq!(analysis.regions.len(), 1, "capture {id}");
+        assert_eq!(analysis.regions[0].side, PageSide::Single, "capture {id}");
+        let detection = detect_pages(&still);
+        assert!(!detection.is_spread, "capture {id}: {detection:?}");
+        // The page 8 region ends at the gutter (x ~0.75-0.8 of the frame), not at the border.
+        let [_, tr, br, _] = analysis.regions[0].quad.corners;
+        assert!(
+            tr.x < 0.85 && br.x < 0.9,
+            "capture {id}: {:?}",
+            analysis.regions[0].quad
+        );
+    }
+    for (name, ids) in [
+        ("session-1", SESSION_1.to_vec()),
+        ("session-3", SESSION_3.collect::<Vec<_>>()),
+    ] {
+        let Some(dir) = session_named(name) else {
+            continue;
+        };
+        for id in ids {
+            let still = still(&dir, id);
+            let analysis = FrameAnalyzer::default().analyze(&recorded_preview(&dir, id, &still), 0);
+            assert!(!analysis.is_spread, "{name} capture {id}: {analysis:#?}");
+        }
+    }
+}
+
+/// `(steady, has text, sharpness)` of every recorded frame region.
+fn recorded_sharpness(dir: &Path) -> Vec<(bool, f32)> {
+    let text = std::fs::read_to_string(dir.join("frames.jsonl")).expect("read frames");
+    let number_after = |line: &str, key: &str, from: usize| -> Option<(f32, usize)> {
+        let at = line[from..].find(key)? + from + key.len();
+        let end = line[at..]
+            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | 'e')))
+            .map_or(line.len(), |e| at + e);
+        Some((line[at..end].parse().ok()?, end))
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let steady = line.contains("\"steady\":true");
+        let mut from = 0;
+        while let Some((sharpness, next)) = number_after(line, "\"sharpness\":", from) {
+            let (brightness, _) = number_after(line, "\"brightness\":", next).unwrap_or((0.0, 0));
+            let (density, end) =
+                number_after(line, "\"text_density\":", next).unwrap_or((0.0, next));
+            // Regions with text in a usable light, as the HoldStill rule requires text.
+            if density >= 0.1 && brightness >= 50.0 {
+                out.push((steady, sharpness));
+            }
+            from = end;
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn steady_frames_are_not_told_to_hold_still() {
+    let threshold = AnalyzerConfig::default().min_sharpness;
+    for name in ["session-1", "session-3"] {
+        let Some(dir) = session_named(name) else {
+            continue;
+        };
+        let frames = recorded_sharpness(&dir);
+        let steady: Vec<f32> = frames.iter().filter(|f| f.0).map(|f| f.1).collect();
+        let moving: Vec<f32> = frames.iter().filter(|f| !f.0).map(|f| f.1).collect();
+        let rate = |values: &[f32], t: f32| {
+            values.iter().filter(|&&s| s < t).count() as f32 / values.len().max(1) as f32
+        };
+        println!(
+            "{name}: {} steady regions, HoldStill from sharpness {:.1}% at the old 600, {:.1}% at \
+             {threshold}; {} moving regions below {threshold}: {:.1}%",
+            steady.len(),
+            100.0 * rate(&steady, 600.0),
+            100.0 * rate(&steady, threshold),
+            moving.len(),
+            100.0 * rate(&moving, threshold)
+        );
+        assert!(steady.len() > 500, "{name}");
+        assert!(rate(&steady, threshold) < 0.01, "{name}");
     }
 }
