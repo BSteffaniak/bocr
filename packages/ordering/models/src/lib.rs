@@ -261,10 +261,10 @@ pub enum PageRegion {
 /// exactly what counts as missing.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PageCoverage {
-    /// Whether the page needs no more shots: its fused text is clean
-    /// (`bocr_ordering::page_text_clean`: lines, at most a stray suspect line, none still cut
-    /// at an end), no place of it that may hold text was hidden in every shot, and its
-    /// completeness (when the caller knows it) is complete.
+    /// Whether the page needs no more shots: it has lines, none still cut at an end, every
+    /// suspect line was seen unobstructed by at least two shots (see `unreadable_lines`), no
+    /// place of it that may hold text was hidden in every shot, and it is complete (both
+    /// ends seen, or its completeness estimate when known).
     pub done: bool,
     /// The shot `missing` refers to: the page's most recent shot (highest capture sequence
     /// number), whose framing matches the live view best.
@@ -276,6 +276,12 @@ pub struct PageCoverage {
     pub missing: Vec<NormRect>,
     /// Where `missing` lies, most area first (empty when nothing is missing).
     pub where_missing: Vec<PageRegion>,
+    /// Indices into the page's `lines` of lines still suspect although at least two shots
+    /// saw them unobstructed: probably misread, but another shot will not read them better.
+    /// They are not in `missing` and do not keep the page from `done` ("done, N lines may
+    /// be wrong"). Ascending.
+    #[serde(default)]
+    pub unreadable_lines: Vec<u32>,
 }
 
 /// A physical page derived from one or more observations.

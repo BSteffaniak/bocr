@@ -136,15 +136,15 @@ impl<'a> Frame<'a> {
         self.pitch
     }
 
-    /// Row (pixels) of the shot's reading of fused line `index`, if it read
-    /// that line.
+    /// The fused lines the shot read nearest above and below position `u`
+    /// (excluding `u` itself): their `(u, y)`.
     #[must_use]
-    pub fn line_y(&self, index: usize) -> Option<f32> {
-        let u = ratio(index, 1);
-        self.anchors
-            .iter()
-            .find(|anchor| (anchor.0 - u).abs() < 0.25)
-            .map(|anchor| anchor.1)
+    pub fn around(&self, u: f32) -> Option<((f32, f32), (f32, f32))> {
+        let below = self.anchors.partition_point(|a| a.0 <= u + 0.25);
+        let above = self.anchors.partition_point(|a| a.0 < u - 0.25);
+        let upper = *self.anchors.get(above.checked_sub(1)?)?;
+        let lower = *self.anchors.get(below)?;
+        Some((upper, lower))
     }
 
     /// The first and last fused line positions the shot read.

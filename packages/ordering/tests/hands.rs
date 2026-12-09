@@ -384,3 +384,48 @@ fn line_parts_around_fingers_join_their_line() {
         assert!(coverage.done, "{coverage:?}");
     }
 }
+
+/// A line every shot reads the same wrong way although they all saw it
+/// clearly (no hand over it): two such shots and it is "seen but
+/// unreadable" — listed, not shaded, and the page is done; with one shot it
+/// is shaded (another shot may read it).
+#[test]
+fn lines_seen_clearly_but_unreadable_do_not_block_done() {
+    let book = book();
+    let target = full_page(&book, 10);
+    let page = &book.pages[target];
+    let nothing = Hand {
+        top: 0,
+        bottom: 0,
+        left: 0,
+        right: 0,
+    };
+    let smudge = |shot: &mut Observation| {
+        for word in &mut shot.body[5].words {
+            word.text = "tl1e".to_owned();
+            word.confidence = 40.0;
+        }
+        shot.occluded.clear();
+    };
+    let mut observations = whole_shots(&book, target);
+    let mut shots = hand_shots(page, &[nothing, nothing]);
+    for shot in &mut shots {
+        smudge(shot);
+    }
+    observations.push(shots[0].clone());
+    let solved = solve(&observations, &[]);
+    let slot = solved.page_of(shots[0].id).unwrap();
+    assert!(slot.lines[5].suspect);
+    let coverage = page_coverage(slot, &observations, None);
+    assert!(!coverage.done, "{coverage:?}");
+    assert!(coverage.unreadable_lines.is_empty());
+    assert!(!coverage.missing.is_empty());
+
+    observations.push(shots[1].clone());
+    let solved = solve(&observations, &[]);
+    let slot = solved.page_of(shots[0].id).unwrap();
+    let coverage = page_coverage(slot, &observations, None);
+    assert!(coverage.done, "{coverage:?}");
+    assert_eq!(coverage.unreadable_lines, [5]);
+    assert!(coverage.missing.is_empty(), "{coverage:?}");
+}

@@ -4,7 +4,7 @@
 use bocr_ocr_models::MarginPosition;
 use bocr_ordering_models::{FusedLine, NormRect, Observation, PageCoverage, PageRegion, PageSlot};
 
-use crate::completeness::{COMPLETE_ENOUGH, Completeness, page_text_clean};
+use crate::completeness::{COMPLETE_ENOUGH, Completeness};
 use crate::geometry::{Frame, Sight};
 use crate::text::ratio;
 
@@ -91,18 +91,21 @@ struct Area {
 /// * the part of every fused line still cut at its start or end (from the
 ///   text column's edge to where the readings of it end) — a line hidden
 ///   under a hand or the frame edge in every shot;
-/// * the band of every suspect fused line, unless the page's text is clean
-///   ([`page_text_clean`] tolerates a stray suspect line, and then the page
-///   does not ask for it);
+/// * the band of every suspect fused line that fewer than [`SEEN_SHOTS`]
+///   shots saw unobstructed (read uncut, its place inside their page image
+///   and not under a hand) — another shot may read it; one that enough
+///   shots saw clearly and still could not read is listed in
+///   [`PageCoverage::unreadable_lines`] instead (re-shooting will not help);
 /// * places inside the text column, between one line above the first fused
 ///   line and one below the last, that every shot either hid under an
 ///   occluded area (at least one) or did not show — text no shot saw,
 ///   including whole lines missing from every shot. Places no shot hid are
 ///   off the page or blank, never missing.
 ///
-/// [`PageCoverage::done`] is true when `missing` is empty, the page's text
-/// is clean ([`page_text_clean`]: lines, few suspect ones, none cut) and the
-/// page is complete: its top and bottom were seen
+/// `missing` means "no shot has seen this part clearly"; the shading never
+/// marks what was seen. [`PageCoverage::done`] is true when the page has
+/// lines, nothing is missing (so no line is cut, and every suspect line is
+/// seen but unreadable) and the page is complete: its top and bottom were seen
 /// ([`PageSlot::top_seen`](bocr_ordering_models::PageSlot::top_seen),
 /// `bottom_seen`), else its completeness estimate, when known, is at least
 /// [`COMPLETE_ENOUGH`]. `missing` can
@@ -127,7 +130,6 @@ pub fn page_coverage(
         .iter()
         .max_by_key(|o| (o.seq, o.id))
         .map_or(page.key, |o| o.id);
-    let clean = page_text_clean(page);
     // Both ends seen: nothing lies above or below the fused lines, whatever
     // the line-count estimate says (chapter openers, short pages).
     let complete = (page.top_seen && page.bottom_seen)
@@ -136,7 +138,29 @@ pub fn page_coverage(
         .iter()
         .filter_map(|observation| Frame::new(observation, &page.lines))
         .collect();
-    let mut areas = line_areas(&page.lines, &frames, !clean);
+    // Suspect lines enough shots saw unobstructed: re-shooting will not
+    // read them better, so they are reported, not shaded.
+    let unreadable_lines: Vec<u32> = page
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(index, line)| {
+            line.suspect && seen_unobstructed(*index, line, &members, &frames) >= SEEN_SHOTS
+        })
+        .map(|(index, _)| u32::try_from(index).unwrap_or(u32::MAX))
+        .collect();
+    let unseen: Vec<bool> = page
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            line.suspect
+                && unreadable_lines
+                    .binary_search(&u32::try_from(index).unwrap_or(u32::MAX))
+                    .is_err()
+        })
+        .collect();
+    let mut areas = line_areas(&page.lines, &frames, &unseen);
     areas.extend(hidden_areas(page.lines.len(), &frames));
     let areas = merge_areas(areas);
     let missing = frames
@@ -151,7 +175,10 @@ pub fn page_coverage(
             rects
         })
         .unwrap_or_default();
-    let done = clean && complete && areas.is_empty();
+    // Done when nothing is unseen: no hidden text, no cut line, no suspect
+    // line a further shot could read better. Lines seen but unreadable do
+    // not block it (`unreadable_lines`).
+    let done = !page.lines.is_empty() && complete && areas.is_empty();
     log::debug!(
         "ordering.coverage page={} reference={reference} done={done} missing={}",
         page.key,
@@ -162,17 +189,65 @@ pub fn page_coverage(
         reference,
         where_missing: regions(&missing),
         missing,
+        unreadable_lines,
     }
 }
 
-/// Areas of fused lines not read cleanly: the unseen start or end of cut
-/// lines, and (`suspect`) whole suspect lines.
-fn line_areas(lines: &[FusedLine], frames: &[Frame<'_>], suspect: bool) -> Vec<Area> {
+/// Shots that must have seen a suspect line unobstructed for it to count
+/// as seen but unreadable (see [`PageCoverage::unreadable_lines`]).
+pub const SEEN_SHOTS: usize = 2;
+
+/// Distinct shots that read fused line `index` uncut (neither end hidden by
+/// a hand or the frame) with its place inside their page image and not
+/// under a hand (shots of unknown page size: uncut suffices).
+fn seen_unobstructed(
+    index: usize,
+    line: &FusedLine,
+    members: &[&Observation],
+    frames: &[Frame<'_>],
+) -> usize {
+    let u = ratio(index, 1);
+    let mut shots: Vec<i64> = line
+        .readings
+        .iter()
+        .filter(|reading| {
+            let Some(shot) = members.iter().find(|o| o.id == reading.observation) else {
+                return false;
+            };
+            let Some(read) = usize::try_from(reading.line)
+                .ok()
+                .and_then(|i| shot.body.get(i))
+            else {
+                return false;
+            };
+            if read.cut_start || read.cut_end {
+                return false;
+            }
+            frames
+                .iter()
+                .find(|frame| frame.observation.id == shot.id)
+                .is_none_or(|frame| {
+                    [0.1, 0.5, 0.9]
+                        .iter()
+                        .all(|&v| frame.sight(u, v) == Sight::Seen)
+                })
+        })
+        .map(|reading| reading.observation)
+        .collect();
+    shots.sort_unstable();
+    shots.dedup();
+    shots.len()
+}
+
+/// Areas of fused lines not seen clearly: the unseen start or end of cut
+/// lines, and whole suspect lines not yet seen unobstructed often enough
+/// (`unseen`, per line).
+fn line_areas(lines: &[FusedLine], frames: &[Frame<'_>], unseen: &[bool]) -> Vec<Area> {
     let mut out = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         let u = ratio(index, 1);
         let (u0, u1) = (u - 0.5, u + 0.5);
-        if suspect && line.suspect {
+        if unseen.get(index).copied().unwrap_or(false) {
             out.push(Area {
                 u0,
                 u1,

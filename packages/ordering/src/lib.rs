@@ -54,7 +54,7 @@ pub use completeness::{
     page_text_clean,
 };
 pub use continuity::Boundary;
-pub use coverage::{COVERAGE_COLUMNS, COVERAGE_ROWS_PER_LINE, page_coverage};
+pub use coverage::{COVERAGE_COLUMNS, COVERAGE_ROWS_PER_LINE, SEEN_SHOTS, page_coverage};
 pub use fusion::{
     ABSENT_MIN_SHOTS, CONSENSUS_MAX_BADNESS, CONSENSUS_MIN_CONFIDENCE, CONSENSUS_PLAUSIBLE_SHOTS,
     CONSENSUS_SHOTS, FRAGMENT_MAX_WORDS, INSERT_FLOOR_CONFIDENCE, INSERT_MAX_BADNESS,

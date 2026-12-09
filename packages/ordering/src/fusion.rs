@@ -132,6 +132,16 @@ const JOIN_FUZZY_MIN_LETTERS: u64 = 6;
 /// [`drop_margin_lines`]).
 const INTERIOR_ROOM: f32 = 1.5;
 
+/// Farthest reach past a hand, in word heights, over which a text line is
+/// continued with the shot's typical slope when neither part has a slope of
+/// its own (see [`line_pieces`]).
+const PIECE_BLIND_REACH: f32 = 12.0;
+
+/// Most distance, in word heights, between where a left part's text line
+/// arrives past a hand and its right part's first word (see
+/// [`line_pieces`]).
+const PIECE_ROW_TOLERANCE: f32 = 0.6;
+
 /// Fewest shared words for a cut line to align with a line containing them.
 const CUT_MATCH_WORDS: usize = 2;
 
@@ -861,6 +871,43 @@ fn outvoted_extra(
     around >= extra.saturating_add(2)
 }
 
+/// Whether one side's words at a line's start (`at_start`) or end are an
+/// extra reading that more shots contradict: the other side is empty there
+/// and not cut (its readings saw the line start or end there), this side is
+/// cut there (it reached on past a hand or the crop edge, e.g. into the
+/// neighbour page's text), and the other side's word next to the edge has
+/// at least two votes more than any word of the extra run.
+fn outvoted_edge(
+    (x, edge_x, cut_x): (&Line<'_>, &std::ops::Range<usize>, bool),
+    (y, edge_y, cut_y): (&Line<'_>, &std::ops::Range<usize>, bool),
+    at_start: bool,
+) -> bool {
+    let check = |full: &Line<'_>,
+                 run: &std::ops::Range<usize>,
+                 empty: &Line<'_>,
+                 at: &std::ops::Range<usize>| {
+        let next = if at_start {
+            at.end
+        } else {
+            at.start.checked_sub(1)?
+        };
+        let around = empty.votes(next);
+        let extra = run
+            .clone()
+            .map(|index| full.votes(index))
+            .max()
+            .unwrap_or(0);
+        Some(around >= extra.saturating_add(2))
+    };
+    if edge_x.is_empty() && !edge_y.is_empty() && !cut_x && cut_y {
+        return check(y, edge_y, x, edge_x).unwrap_or(false);
+    }
+    if edge_y.is_empty() && !edge_x.is_empty() && !cut_y && cut_x {
+        return check(x, edge_x, y, edge_y).unwrap_or(false);
+    }
+    false
+}
+
 /// Mean votes of words `range` of `line`.
 fn mean_votes(line: &Line<'_>, range: std::ops::Range<usize>) -> f32 {
     if range.is_empty() {
@@ -1049,6 +1096,10 @@ impl Builder {
         let cut = if edge_x.len() == edge_y.len() {
             self.vote_run((x, edge_x.start), (y, edge_y.start), edge_x.len());
             cut_x && cut_y
+        } else if outvoted_edge((x, &edge_x, cut_x), (y, &edge_y, cut_y), at_start) {
+            // Readings that saw the line end there outvote one reaching on
+            // past a hand or the crop edge (into a neighbour page's text).
+            false
         } else if pick_edge(
             (x, edge_x.clone()),
             (y, edge_y.clone()),
@@ -1647,44 +1698,107 @@ fn joined<'a>(
     )
 }
 
+/// Center of a box in pixels.
+#[allow(clippy::cast_precision_loss)] // Image coordinates are far below 2^24.
+fn center(bbox: &bocr_ocr_models::BBox) -> (f32, f32) {
+    (
+        (bbox.left + bbox.right) as f32 / 2.0,
+        (bbox.top + bbox.bottom) as f32 / 2.0,
+    )
+}
+
+/// Slope (pixels down per pixel right) of a line's text from its first and
+/// last word, when they are at least `span` pixels apart.
+fn slope(line: &OcrLine, span: f32) -> Option<f32> {
+    let (first, last) = (line.words.first()?, line.words.last()?);
+    let ((x0, y0), (x1, y1)) = (center(&first.bbox), center(&last.bbox));
+    (x1 - x0 >= span).then(|| (y1 - y0) / (x1 - x0))
+}
+
 /// Per body line in order: the pieces (indices, left to right) of the
 /// printed line it starts, or nothing when it continues one started
 /// earlier, or just itself.
 ///
-/// A line cut at its end and a line cut at its start on the same row
-/// (vertically overlapping by at least half the lower line's height) and
-/// to its right are the left and right parts of one printed line a hand
-/// covered the middle of; chains of such parts form one line, headed by
-/// the leftmost part.
+/// A line cut at its end and a line cut at its start to its right are the
+/// left and right parts of one printed line a hand covered the middle of
+/// when the right part's first word lies where the left part's text line,
+/// continued past the hand, arrives: within [`PIECE_ROW_TOLERANCE`] of a
+/// word height. The text line is continued with the slope of the parts'
+/// own words (a tilted or curled page: the right end of a row can sit
+/// lower than the next row's left end), else the shot's typical slope.
+/// Closest fits pair first; chains of parts form one line, headed by the
+/// leftmost part.
 fn line_pieces(body: &[OcrLine]) -> Vec<Vec<usize>> {
-    let same_row = |a: &OcrLine, b: &OcrLine| {
-        let overlap = a.bbox.bottom.min(b.bbox.bottom) - a.bbox.top.max(b.bbox.top);
-        let height = a.bbox.height().min(b.bbox.height()).max(1);
-        overlap * 2 >= height
-    };
-    // Right partner of each piece cut at its end: the nearest piece cut at
-    // its start on its row to its right.
+    if !body.iter().any(|line| line.cut_end) || !body.iter().any(|line| line.cut_start) {
+        return (0..body.len()).map(|index| vec![index]).collect();
+    }
+    #[allow(clippy::cast_precision_loss)] // Pixel heights.
+    let mut heights: Vec<f32> = body
+        .iter()
+        .flat_map(|line| line.words.iter().map(|word| word.bbox.height() as f32))
+        .filter(|h| *h > 0.0)
+        .collect();
+    heights.sort_unstable_by(f32::total_cmp);
+    let height = heights
+        .get(heights.len() / 2)
+        .copied()
+        .unwrap_or(1.0)
+        .max(1.0);
+    let mut slopes: Vec<f32> = body
+        .iter()
+        .filter_map(|line| slope(line, 8.0 * height))
+        .collect();
+    slopes.sort_unstable_by(f32::total_cmp);
+    let typical = slopes.get(slopes.len() / 2).copied().unwrap_or(0.0);
+    // Candidate pairs (misfit, left, right).
+    let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+    for (index, line) in body.iter().enumerate() {
+        let Some(last) = line.words.last().filter(|_| line.cut_end) else {
+            continue;
+        };
+        let (x0, y0) = center(&last.bbox);
+        for (other, piece) in body.iter().enumerate() {
+            let Some(first) = piece
+                .words
+                .first()
+                .filter(|_| piece.cut_start && other != index)
+            else {
+                continue;
+            };
+            #[allow(clippy::cast_precision_loss)] // Pixel coordinates.
+            let gap_ok = piece.bbox.left as f32 >= line.bbox.right as f32 - height;
+            if !gap_ok {
+                continue;
+            }
+            let (x1, y1) = center(&first.bbox);
+            let own: Vec<f32> = [slope(line, 3.0 * height), slope(piece, 3.0 * height)]
+                .into_iter()
+                .flatten()
+                .collect();
+            // Without the parts' own slope, only a short reach past the
+            // hand is predictable (a curled page bends more than the
+            // typical slope says).
+            if own.is_empty() && x1 - x0 > PIECE_BLIND_REACH * height {
+                continue;
+            }
+            let tilt = if own.is_empty() {
+                typical
+            } else {
+                own.iter().sum::<f32>() / ratio(own.len(), 1)
+            };
+            let misfit = ((x1 - x0).mul_add(tilt, y0) - y1).abs() / height;
+            if misfit <= PIECE_ROW_TOLERANCE {
+                candidates.push((misfit, index, other));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut right: Vec<Option<usize>> = vec![None; body.len()];
     let mut has_left = vec![false; body.len()];
-    for (index, line) in body.iter().enumerate() {
-        if !line.cut_end || line.words.is_empty() {
-            continue;
-        }
-        let partner = body
-            .iter()
-            .enumerate()
-            .filter(|&(other, piece)| {
-                other != index
-                    && !has_left[other]
-                    && piece.cut_start
-                    && !piece.words.is_empty()
-                    && piece.bbox.left >= line.bbox.right - line.bbox.height()
-                    && same_row(line, piece)
-            })
-            .min_by_key(|(_, piece)| piece.bbox.left);
-        if let Some((other, _)) = partner {
-            right[index] = Some(other);
-            has_left[other] = true;
+    for (_, left, piece) in candidates {
+        if right[left].is_none() && !has_left[piece] {
+            right[left] = Some(piece);
+            has_left[piece] = true;
         }
     }
     (0..body.len())
@@ -1764,6 +1878,7 @@ pub fn fuse_hashed(
     }
     let lines: Vec<FusedLine> = fused
         .into_iter()
+        .map(|line| trim_outvoted_tail(line, members))
         .map(|line| {
             let mut assessment = line.assessment();
             if assessment.suspect && confirmed(&line, &assessment, members) {
@@ -1784,7 +1899,186 @@ pub fn fuse_hashed(
             }
         })
         .collect();
-    drop_margin_lines(drop_fragment_lines(lines), members)
+    // Absorbing pieces brings others next to their line: until none is left.
+    let mut lines = drop_fragment_lines(lines);
+    for _ in 0..PIECE_PASSES {
+        let before = lines.len();
+        lines = absorb_pieces(lines);
+        if lines.len() == before {
+            break;
+        }
+    }
+    drop_margin_lines(lines, members)
+}
+
+/// Drops the words a fused line has past where most of its readings end.
+///
+/// When the line is cut at its end (its last words came from a reading
+/// that went on past a hand or the crop edge, e.g. into the neighbour
+/// page's text) but at least two more of its readings are not cut there and
+/// end at the same earlier word, the line ends there: the words after it
+/// are dropped and the line is no longer cut.
+fn trim_outvoted_tail<'a>(line: Line<'a>, members: &[&'a Observation]) -> Line<'a> {
+    if !line.cut_end || line.words.len() < 2 {
+        return line;
+    }
+    let readings = line.readings();
+    let hashes = line.hashes();
+    let (mut uncut_ends, mut cut_ends) = (Vec::new(), Vec::new());
+    for reading in readings.iter() {
+        let Some(read) = members
+            .iter()
+            .find(|o| o.id == reading.observation)
+            .and_then(|o| o.body.get(usize::try_from(reading.line).ok()?))
+        else {
+            continue;
+        };
+        let Some(hash) = read.words.last().and_then(|w| token_hash(&w.text)) else {
+            continue;
+        };
+        if read.cut_end {
+            cut_ends.push(hash);
+        } else {
+            uncut_ends.push(hash);
+        }
+    }
+    // The fused word the uncut readings end on, the last one at most.
+    let mut best: Option<(usize, usize)> = None;
+    for &end in &uncut_ends {
+        let Some(at) = hashes[..hashes.len() - 1].iter().rposition(|h| *h == end) else {
+            continue;
+        };
+        let count = uncut_ends.iter().filter(|other| **other == end).count();
+        if best.is_none_or(|(_, votes)| count > votes) {
+            best = Some((at, count));
+        }
+    }
+    let Some((at, votes)) = best else {
+        return line;
+    };
+    // Cut readings that reach past that word (left parts beside a hand end
+    // earlier and do not count).
+    let reaching = cut_ends
+        .iter()
+        .filter(|end| !hashes[..=at].contains(end))
+        .count();
+    if votes < reaching.max(1) + 1 || votes < 2 {
+        return line;
+    }
+    let readings = readings.into_owned();
+    let mut tallies = Vec::with_capacity(at + 1);
+    line.extend_tallies(&mut tallies, 0..at + 1);
+    Line::new(
+        Origin {
+            source: line.source,
+            index: line.index,
+            confidence: line.confidence,
+            layout_suspect: line.layout_suspect,
+            cut_start: line.cut_start,
+            cut_end: false,
+            hole: line.hole,
+            readings,
+        },
+        Cow::Owned(line.words[..=at].to_vec()),
+        tallies,
+    )
+}
+
+/// Most passes of [`absorb_pieces`].
+const PIECE_PASSES: usize = 4;
+
+/// Lines around a cut line searched for the full line it is a piece of
+/// (see [`absorb_pieces`]).
+const PIECE_NEIGHBORS: usize = 3;
+
+/// Whether the normalized words `piece` read in order inside `whole`, all of
+/// them for up to two words, all but a quarter (at least one) for more.
+fn read_inside(piece: &[String], whole: &[String]) -> bool {
+    // A lone digit is a footnote marker or a stray mark, not text.
+    let piece: Vec<&String> = piece
+        .iter()
+        .filter(|word| !(word.len() == 1 && word.chars().all(|c| c.is_ascii_digit())))
+        .collect();
+    if piece.is_empty() {
+        return false;
+    }
+    // The same word, or one read with a mark glued on ("society1").
+    let same = |a: &String, b: &String| {
+        a == b
+            || (a.len().min(b.len()) >= 3
+                && (a.starts_with(b.as_str()) || b.starts_with(a.as_str())))
+    };
+    let allowed = if piece.len() <= 2 {
+        0
+    } else {
+        (piece.len() / 4).max(1)
+    };
+    let mut at = 0;
+    let mut misses = 0;
+    for word in &piece {
+        if let Some(found) = whole[at..].iter().position(|other| same(other, word)) {
+            at += found + 1;
+        } else {
+            misses += 1;
+        }
+    }
+    misses <= allowed && misses < piece.len()
+}
+
+/// Folds pieces that stayed separate into the full line they belong to: a
+/// fused line cut at an end (or uncut, of at least three words, inside a
+/// line more than twice as long) whose words read in order inside an uncut
+/// line at most [`PIECE_NEIGHBORS`] lines away (see [`read_inside`]) is that
+/// line's left or right part, which another shot read whole (a part beside
+/// a hand that no alignment could pair, or two parts of different lines
+/// joined on a curled page). Its readings move to the full line.
+fn absorb_pieces(mut lines: Vec<FusedLine>) -> Vec<FusedLine> {
+    // Only pages with cut lines (hands, crops) have pieces.
+    if !lines.iter().any(|line| line.cut_start || line.cut_end) {
+        return lines;
+    }
+    let words: Vec<Vec<String>> = lines
+        .iter()
+        .map(|line| crate::text::normalized_words(&line.text))
+        .collect();
+    let mut into: Vec<Option<usize>> = vec![None; lines.len()];
+    for (index, line) in lines.iter().enumerate() {
+        let cut = line.cut_start || line.cut_end;
+        // An uncut line is a piece only when it is clearly part of a much
+        // longer line (two parts joined across a hand, misread in places).
+        if words[index].is_empty() || (!cut && words[index].len() < 3) {
+            continue;
+        }
+        let from = index.saturating_sub(PIECE_NEIGHBORS);
+        let to = (index + PIECE_NEIGHBORS).min(lines.len() - 1);
+        into[index] = (from..=to)
+            .filter(|&other| other != index)
+            .filter(|&other| {
+                let whole = &lines[other];
+                !whole.cut_start
+                    && !whole.cut_end
+                    && words[other].len() > words[index].len() * if cut { 1 } else { 2 }
+                    && read_inside(&words[index], &words[other])
+            })
+            .min_by_key(|&other| other.abs_diff(index));
+    }
+    if into.iter().all(Option::is_none) {
+        return lines;
+    }
+    for index in 0..lines.len() {
+        if let Some(target) = into[index] {
+            let moved = std::mem::take(&mut lines[index].readings);
+            let readings = &mut lines[target].readings;
+            readings.extend(moved);
+            readings.sort_unstable();
+            readings.dedup();
+        }
+    }
+    lines
+        .into_iter()
+        .zip(into)
+        .filter_map(|(line, into)| into.is_none().then_some(line))
+        .collect()
 }
 
 /// Most words of a cut line [`drop_fragment_lines`] may drop.
@@ -1986,16 +2280,13 @@ fn drop_margin_lines(lines: Vec<FusedLine>, members: &[&Observation]) -> Vec<Fus
                             (u + 0.5, 0.5),
                         ]);
                     }
-                    // Inside: the shot read the lines on either side one
-                    // line apart, with no room for this one between them.
+                    // Inside: the shot read the nearest lines above and
+                    // below one line apart, with no room for this one (or
+                    // the other lines between them) in between.
                     doubtful
-                        && index > 0
-                        && frame
-                            .line_y(index - 1)
-                            .zip(frame.line_y(index + 1))
-                            .is_some_and(|(above, below)| {
-                                below - above < INTERIOR_ROOM * frame.pitch()
-                            })
+                        && frame.around(u).is_some_and(|((_, above), (_, below))| {
+                            below - above < INTERIOR_ROOM * frame.pitch()
+                        })
                         && seen(&[(u, 0.5)])
                 })
                 .count();
@@ -2484,6 +2775,79 @@ mod tests {
         }
         let refs: Vec<&Observation> = curled.iter().collect();
         assert!(fuse(&refs, 1)[0].suspect);
+    }
+
+    /// A hand over the middle of a tilted page: OCR reads each row's left
+    /// and right parts as separate lines, the right parts three rows lower
+    /// than their left parts (a plain row overlap would pair each left part
+    /// with an earlier row's right part). The parts join their own row, so
+    /// with a full shot the page fuses line for line.
+    #[test]
+    fn tilted_parts_join_their_own_row() {
+        let rows: Vec<Vec<String>> = (0..8)
+            .map(|r| {
+                (0..10)
+                    .map(|k| format!("w{r}x{k}harbor"))
+                    .collect::<Vec<String>>()
+            })
+            .collect();
+        let word = |text: &str, x: i32, y: i32| OcrWord {
+            text: text.to_owned(),
+            confidence: 90.0,
+            bbox: BBox {
+                left: x,
+                top: y,
+                right: x + 80,
+                bottom: y + 30,
+            },
+        };
+        // Slope 0.15: 100 px of x lowers the text by 15 px.
+        let piece = |row: usize, range: std::ops::Range<usize>, start: bool, end: bool| {
+            let y0 = 100 + i32::try_from(row).unwrap() * 40;
+            let words: Vec<OcrWord> = range
+                .map(|k| {
+                    let x = 50 + i32::try_from(k).unwrap() * 100;
+                    word(&rows[row][k], x, y0 + x * 15 / 100)
+                })
+                .collect();
+            let mut out = line("", 90.0);
+            out.bbox = BBox {
+                left: words[0].bbox.left,
+                top: words.iter().map(|w| w.bbox.top).min().unwrap(),
+                right: words[words.len() - 1].bbox.right,
+                bottom: words.iter().map(|w| w.bbox.bottom).max().unwrap(),
+            };
+            out.words = words;
+            out.cut_start = start;
+            out.cut_end = end;
+            out
+        };
+        let mut hand = obs(1, 0.9, &[]);
+        for row in 0..rows.len() {
+            hand.body.push(piece(row, 0..4, false, true));
+            hand.body.push(piece(row, 7..10, true, false));
+        }
+        let mut full = obs(2, 0.5, &[]);
+        full.body = (0..rows.len())
+            .map(|row| piece(row, 0..10, false, false))
+            .collect();
+        let truth: Vec<String> = rows.iter().map(|row| row.join(" ")).collect();
+        for base in [1, 2] {
+            let fused = fuse(&[&hand, &full], base);
+            assert_eq!(texts(&fused), truth, "base {base}");
+            assert!(fused.iter().all(|l| !l.cut_start && !l.cut_end));
+        }
+        // Alone, the hand shot keeps one line per row, each with its middle
+        // unseen.
+        let alone = fuse(&[&hand], 1);
+        assert_eq!(alone.len(), rows.len());
+        for (fused, row) in alone.iter().zip(&rows) {
+            assert_eq!(
+                fused.text,
+                format!("{} {}", row[..4].join(" "), row[7..].join(" "))
+            );
+            assert!(fused.cut_end);
+        }
     }
 
     #[test]

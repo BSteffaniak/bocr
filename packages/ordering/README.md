@@ -98,13 +98,17 @@ does not matter. 800 observations solve in a few milliseconds in release builds.
    not occluded, past their own lines) and read nothing: a running footer or header one shot
    took for body text. Every fused line lists the shot lines it was read from (`readings`)
    and whether it is still cut. Before aligning, a shot's line cut at its end and a line cut at
-   its start on the same row to its right (OCR read one printed line as two parts around a
-   hand) are joined into one line with a hole; a reading that saw the middle fills it, and a
+   its start to its right whose first word lies where the left part's text line arrives past
+   the hand (continued with the parts' own word slope, else the shot's typical slope, within
+   0.6 word heights; closest fits first: tilted and curled pages) are joined into one line
+   with a hole; a reading that saw the middle fills it, and a
    hole no shot filled leaves the line cut at the end. A word one shot read between two
    matched words that ≥ 2 more shots read nothing for (a stray mark) is dropped. Inside the
-   page, a suspect or cut line read by one shot is dropped when ≥ 2 other shots read the
-   lines on either side less than 1.5 pitches apart (no room for it), the place not
-   occluded. A line the lexicon flags (rare names, a footnote digit) is
+   page, a suspect or cut line read by one shot is dropped when ≥ 2 other shots read their
+   nearest lines above and below it less than 1.5 pitches apart (no room for it), the place not
+   occluded. A cut line whose words read in order inside an uncut line ≤ 3 lines away is that
+   line's part and is folded into it; a line's tail that only cut readings have, past where
+   ≥ 2 more uncut readings end, is dropped (neighbour-page text past the crop edge). A line the lexicon flags (rare names, a footnote digit) is
    not suspect when 2 shots read the same normalized words (one word may be ≤ 2 characters
    off) confidently (line confidence ≥ 70), not layout-suspect and not cut, and the line is
    fairly plausible (badness ≤ 0.35), or when 3 such shots do.
@@ -147,11 +151,13 @@ text have no entry.
 `PageCoverage { done, reference, missing, where_missing }` in the frame of the page's most
 recent shot (`reference`). Each member shot is placed relative to the fused lines through
 `FusedLine::readings` (line centers, piecewise linear; text column from its line edges), so
-`missing` (rectangles normalized by the reference shot's `page_size`) holds: the unseen part
-of every line still cut, every suspect line's band unless the text is clean anyway, and every
-place in the text column no shot saw while at least one shot had a hand (`occluded`) over it
-(including whole lines hidden in every shot). `done` = `page_text_clean` (lines, ≤ 1 stray
-suspect line, no cut line) and nothing missing and completeness (when known) ≥ 0.9.
+`missing` (rectangles normalized by the reference shot's `page_size`) means "no shot has seen
+this part clearly": the unseen part of every line still cut, the band of every suspect line
+fewer than 2 shots saw unobstructed (read uncut, not under a hand), and every place in the text
+column no shot saw while at least one shot had a hand (`occluded`) over it (including whole
+lines hidden in every shot). Suspect lines that ≥ 2 shots saw unobstructed are "seen but
+unreadable" (`unreadable_lines`): not shaded, not blocking. `done` = lines, nothing missing,
+and complete (both ends seen, else completeness ≥ 0.9 when known).
 `where_missing` sums the areas into Left/Right/Top/Bottom/Middle for guidance text. One page
 costs well under a millisecond (a 4-rows-per-line × 16-column grid sampled per shot).
 

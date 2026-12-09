@@ -385,8 +385,16 @@ fn occluded_shot_joins_its_page_across_replays() {
 /// in) and session 3 by the current one (version 1). Stills are per
 /// session and trigger (a spread's two sides share one).
 fn both_sessions(dir: &Path) -> Vec<Observation> {
+    sessions_book(dir, &[(1, "session-1", 0), (3, "session-3", 1)])
+}
+
+/// Observations of the given sessions `(session id, folder, pipeline
+/// version)` as one book, with the fast margin pass's page numbers from each
+/// session's events where the full reading has none (as the app does).
+fn sessions_book(dir: &Path, sessions: &[(i64, &str, u32)]) -> Vec<Observation> {
     let mut shots = Vec::new();
-    for (session, sessions, version) in [(1_i64, "session-1", 0_u32), (3, "session-3", 1)] {
+    for &(session, sessions, version) in sessions {
+        let quick = quick_labels(&dir.join(sessions).join("events.jsonl"));
         for trigger in 1..=40_i64 {
             for side in ["single", "left", "right"] {
                 let path = dir.join(format!("{sessions}/reading-{trigger}-{side}.json"));
@@ -398,6 +406,16 @@ fn both_sessions(dir: &Path) -> Vec<Observation> {
                 let id = recorded["observation_id"].as_i64().expect("observation id");
                 let reading: PageReading =
                     serde_json::from_value(recorded["reading"].take()).expect("page reading");
+                let printed_number = reading.printed_number.clone().or_else(|| {
+                    let value = quick.get(&u32::try_from(trigger).ok()?)?;
+                    Some(PrintedPageNumber {
+                        label: PageLabel::arabic(*value),
+                        raw: value.to_string(),
+                        confidence: QUICK_CONFIDENCE,
+                        position: MarginPosition::Footer,
+                        horizontal: HorizontalPosition::Center,
+                    })
+                });
                 shots.push(Observation {
                     id,
                     seq: u64::try_from(id).unwrap_or(0),
@@ -408,7 +426,7 @@ fn both_sessions(dir: &Path) -> Vec<Observation> {
                         "right" => SpreadSide::Right,
                         _ => SpreadSide::Single,
                     },
-                    printed_number: reading.printed_number.clone(),
+                    printed_number,
                     header_text: reading.header_text.clone(),
                     body: reading.body().cloned().collect::<Vec<OcrLine>>(),
                     quality_score: reading.quality.score,
@@ -567,5 +585,68 @@ fn current_pipeline_groups_every_shot() {
                 println!("  page {number} WER {:.4}", wer(&truth, &page.text()));
             }
         }
+    }
+}
+
+/// Session 4 (the phone's own readings, hand-on-page) into the same book
+/// as sessions 1 and 3 (older pipelines: grouping and labels only). Page 6
+/// was shot 7 times with the hand in different places on a tilted, curled
+/// page: the parts of each printed line join their own line only (no "This
+/// is not the are evil"), the page fuses to its 40 lines, and with nothing
+/// unseen it is done (lines seen clearly but still suspect are listed, not
+/// shaded).
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn fourth_session_page_6() {
+    let Some(dir) = book_dir() else { return };
+    if !dir.join("session-4").is_dir() {
+        return;
+    }
+    let shots = sessions_book(
+        &dir,
+        &[
+            (1, "session-1", 0),
+            (3, "session-3", 0),
+            (4, "session-4", 3),
+        ],
+    );
+    let book = solve(&shots, &[]);
+    let complete = completeness(&book);
+    for page in book.pages() {
+        let coverage = page_coverage(page, &shots, complete.get(&page.key));
+        println!(
+            "page {:?} members {:?} lines {} unclear {} done {} missing {} where {:?} unreadable {:?}",
+            page.label.map(|l| l.value),
+            page.members,
+            page.lines.len(),
+            page.lines.iter().filter(|l| !l.is_clean()).count(),
+            coverage.done,
+            coverage.missing.len(),
+            coverage.where_missing,
+            coverage.unreadable_lines
+        );
+    }
+    let page = book.page_of(46).expect("page 6");
+    for id in [10, 13, 27, 30, 46, 52] {
+        assert!(page.members.contains(&id), "{:?}", page.members);
+    }
+    let text = page.text();
+    for bad in ["the are evil", "bed of Orthodox teaching", "men, The (325)"] {
+        assert!(!text.contains(bad), "{text}");
+    }
+    if let Some(truth) = truth(&dir, 6) {
+        let printed = truth.lines().filter(|line| !line.trim().is_empty()).count();
+        assert!(page.lines.len().abs_diff(printed) <= 1, "{text}");
+        let fused_wer = wer(&truth, &text);
+        println!("page 6 WER {fused_wer:.4}");
+        assert!(fused_wer <= 0.015, "{fused_wer}\n{text}");
+    }
+    let coverage = page_coverage(page, &shots, complete.get(&page.key));
+    assert!(coverage.done, "{coverage:?}");
+    assert!(coverage.missing.is_empty());
+    for (shot, done) in [(40, true), (54, true)] {
+        let page = book.page_of(shot).expect("page");
+        let coverage = page_coverage(page, &shots, complete.get(&page.key));
+        assert_eq!(coverage.done, done, "page of {shot}: {coverage:?}");
     }
 }
