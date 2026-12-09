@@ -25,6 +25,7 @@ mod occlusion;
 mod pool;
 mod quality;
 mod scale;
+mod straighten;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -54,6 +55,10 @@ pub use quality::{
     UNUSABLE_CONFIDENCE, grade, grade_with,
 };
 pub use scale::{estimate_x_height, resize};
+pub use straighten::{
+    DUPLICATE_FRACTION, MIN_DUPLICATE_WORDS, MIN_TALL_LINES, TALL_LINE_HEIGHTS,
+    TALL_LINES_FRACTION, is_fragmented,
+};
 
 /// Errors from OCR.
 #[derive(Debug, thiserror::Error)]

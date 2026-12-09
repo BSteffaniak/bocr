@@ -673,33 +673,39 @@ pub fn interpret_with(mut ocr: PageOcr, metrics: &FrameMetrics, occluded: &[BBox
     let occluded = trusted.as_slice();
     crate::occlusion::apply_occlusion(&mut ocr, occluded);
     crate::occlusion::mark_edge_cuts(&mut ocr);
-    let split = split_margins(&ocr);
+    // Layout analysis in a levelled frame when rows slope (a page photographed at an
+    // angle): sloped line boxes would overlap their neighbours.
+    let (mut frame, frame_occluded) = crate::straighten::level(&ocr, occluded)
+        .unwrap_or_else(|| (ocr.clone(), occluded.to_vec()));
+    let split = split_margins(&frame);
     for (index, suspect) in split.body.iter().zip(crate::assess::layout_suspects_with(
-        &ocr,
+        &frame,
         &split.body,
-        occluded,
+        &frame_occluded,
     )) {
-        if let Some(line) = ocr.lines.get_mut(*index as usize) {
-            line.layout_suspect = suspect;
+        for lines in [&mut ocr.lines, &mut frame.lines] {
+            if let Some(line) = lines.get_mut(*index as usize) {
+                line.layout_suspect = suspect;
+            }
         }
     }
     let header: Vec<Vec<&OcrWord>> = split
         .header
         .iter()
-        .map(|row| row.words(&ocr.lines))
+        .map(|row| row.words(&frame.lines))
         .collect();
     let footer: Vec<Vec<&OcrWord>> = split
         .footer
         .iter()
-        .map(|row| row.words(&ocr.lines))
+        .map(|row| row.words(&frame.lines))
         .collect();
-    let margins = read_margins(&header, &footer, ocr.width);
+    let margins = read_margins(&header, &footer, frame.width);
     let quality = crate::quality::grade_with(
-        &ocr,
+        &frame,
         &split.body,
         margins.number.is_some(),
         metrics,
-        occluded,
+        &frame_occluded,
     );
     log::debug!(
         "ocr.interpret lines={} body={} noise={} number={:?} header={:?} footer={:?} grade={:?}",

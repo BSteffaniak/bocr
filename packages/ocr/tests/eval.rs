@@ -23,7 +23,8 @@
 //!   input, page-height ppi, automatic layout); `new` is the defaults (with occluder boxes);
 //!   the others isolate one change each (`gray`, `oracle-ppi`, `gray-xh`, `gray-xh-up`,
 //!   `gray-auto`, `gray-col`, `gray-block`, `gray-col-up`, `bin-col`, `new-blind`: no
-//!   occluder boxes, `new-nocol`: no column split, `new-auto`: automatic layout).
+//!   occluder boxes, `new-nocol`: no column split, `new-flat`: no straightening of
+//!   fragmented readings, `new-auto`: automatic layout).
 //! * `BOCR_EVAL_LANGUAGE=eng_fast` reads with that model from the Android tessdata
 //!   directory instead of the embedded `eng`
 //! * `BOCR_EVAL_FILTER=crop` only runs degradations whose name contains the text
@@ -216,6 +217,15 @@ fn degradations() -> Vec<Degradation> {
         Degradation {
             neighbour: 0.2,
             ..phone("neighbour", 20.0)
+        },
+        Degradation {
+            quad_skew: (-0.012, 0.05),
+            ..phone("keystone", 22.0)
+        },
+        Degradation {
+            quad_skew: (-0.01, 0.04),
+            curl: 0.04,
+            ..phone("keystone curl", 22.0)
         },
         Degradation {
             neighbour: 0.3,
@@ -438,6 +448,23 @@ fn variants() -> Vec<Variant> {
                     &ReadOptions {
                         occluded: page.occluded.clone(),
                         split_columns: false,
+                        ..ReadOptions::default()
+                    },
+                )
+                .expect("read")
+            },
+        },
+        Variant {
+            name: "new-flat",
+            process: ProcessConfig::default(),
+            read: |pool, page, _| {
+                pool.full_read_with(
+                    &page.ocr_input,
+                    page.estimated_ppi,
+                    &page.metrics,
+                    &ReadOptions {
+                        occluded: page.occluded.clone(),
+                        straighten: false,
                         ..ReadOptions::default()
                     },
                 )

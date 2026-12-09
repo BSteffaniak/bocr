@@ -119,6 +119,10 @@ pub struct Degradation {
     pub glare: f32,
     /// Page-outline detection error (fraction of page width per corner).
     pub quad_jitter: f32,
+    /// Vertical error of the detected outline's top-right and bottom-right corners
+    /// (fractions of the page height, positive down): rectification then leaves rows whose
+    /// slope changes down the page (keystone).
+    pub quad_skew: (f32, f32),
     /// Fingers resting on the page.
     pub fingers: Vec<Finger>,
     /// Width of a strip of the neighbouring page left of this one that the page outline
@@ -143,6 +147,7 @@ impl Degradation {
             crop: Crop::FULL,
             glare: 0.0,
             quad_jitter: 0.0,
+            quad_skew: (0.0, 0.0),
             fingers: Vec::new(),
             neighbour: 0.0,
         }
@@ -164,6 +169,7 @@ impl Degradation {
             crop: Crop::FULL,
             glare: 0.0,
             quad_jitter: 0.004,
+            quad_skew: (0.0, 0.0),
             fingers: Vec::new(),
             neighbour: 0.0,
         }
@@ -650,8 +656,15 @@ pub fn photograph(page: &SyntheticPage, degradation: &Degradation, seed: u64) ->
     let jitter = f64::from(d.quad_jitter) * page_w;
     let mut points = [Point { x: 0.0, y: 0.0 }; 4];
     for (k, &(px, py)) in crop_photo.iter().enumerate() {
+        // Corners are top-left, top-right, bottom-right, bottom-left.
+        let skew = match k {
+            1 => f64::from(d.quad_skew.0) * page_h,
+            2 => f64::from(d.quad_skew.1) * page_h,
+            _ => 0.0,
+        };
         let px = (px - min_x + f64::from(rng.range(-1.0, 1.0)) * jitter).clamp(0.0, w as f64);
-        let py = (py - min_y + f64::from(rng.range(-1.0, 1.0)) * jitter).clamp(0.0, h as f64);
+        let py =
+            (py - min_y + skew + f64::from(rng.range(-1.0, 1.0)) * jitter).clamp(0.0, h as f64);
         points[k] = Point {
             x: (px / w as f64) as f32,
             y: (py / h as f64) as f32,

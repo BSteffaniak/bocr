@@ -781,7 +781,7 @@ impl ScanSession {
 /// Bump it whenever vision or OCR changes what a reading contains: shots read
 /// by an older version are re-read from their stored images, or outranked by
 /// newer shots of the same page.
-pub const PIPELINE_VERSION: u32 = 2;
+pub const PIPELINE_VERSION: u32 = 3;
 
 /// Width at which a still is compared with the preview that triggered it.
 const CHECK_WIDTH: u32 = 480;

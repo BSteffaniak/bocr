@@ -501,3 +501,247 @@ fn recorded_timing() {
         );
     }
 }
+
+/// Truth page of a recorded shot (`None`: no typed truth).
+fn truth_page(session: &str, still: u32) -> Option<u32> {
+    TRUTH_SHOTS
+        .iter()
+        .find(|(s, n, _)| *s == session && *n == still)
+        .map(|(_, _, page)| *page)
+}
+
+/// Re-reads every page image of a `bocr replay` diagnostics directory (`BOCR_REPLAY_DIR`;
+/// `BOCR_REPLAY_SESSION=session-1|session-3` picks the truth pages) with the phone's model
+/// (`eng_fast` from the Android tessdata), with and without straightening fragmented
+/// readings, and prints lines, suspect lines, WER and time per shot.
+#[test]
+#[ignore = "needs a local replay directory"]
+fn replay_reread() {
+    let (Ok(dir), Some(fixtures)) = (std::env::var("BOCR_REPLAY_DIR"), fixtures()) else {
+        eprintln!("skipping: set BOCR_REPLAY_DIR");
+        return;
+    };
+    let session = std::env::var("BOCR_REPLAY_SESSION").unwrap_or_else(|_| "session-1".into());
+    let tessdata =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/android/generated/assets/tessdata");
+    let pool = OcrPool::new(OcrConfig {
+        tessdata_dir: Some(tessdata),
+        fast_language: "eng_fast".to_string(),
+        best_language: "eng_fast".to_string(),
+        workers: 1,
+    })
+    .expect("pool");
+    let mut entries: Vec<(u32, String)> = std::fs::read_dir(&dir)
+        .expect("replay dir")
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let stem = name
+                .strip_prefix("reading-")?
+                .strip_suffix(".json")?
+                .to_string();
+            let still: u32 = stem.split('-').next()?.parse().ok()?;
+            Some((still, stem))
+        })
+        .collect();
+    entries.sort();
+    println!(
+        "\n{:>9} {:>4} | {:>18} | {:>18} | straightened",
+        "shot", "page", "off: lns sus WER ms", "on: lns sus WER ms"
+    );
+    let mut totals = [0.0_f64; 2];
+    for (still, stem) in entries {
+        let Ok(bytes) = std::fs::read(Path::new(&dir).join(format!("page-{stem}.jpg"))) else {
+            continue;
+        };
+        let image = bocr_vision::decode_image(&bytes).expect("decode");
+        let text = std::fs::read_to_string(Path::new(&dir).join(format!("reading-{stem}.json")))
+            .expect("reading");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let stored: PageReading =
+            serde_json::from_value(value["reading"].clone()).expect("reading");
+        let occluded = stored
+            .occluded
+            .iter()
+            .map(|b| bocr_vision_models::PixelRect {
+                left: u32::try_from(b.left.max(0)).unwrap_or(0),
+                top: u32::try_from(b.top.max(0)).unwrap_or(0),
+                right: u32::try_from(b.right.max(0)).unwrap_or(0),
+                bottom: u32::try_from(b.bottom.max(0)).unwrap_or(0),
+            })
+            .collect::<Vec<_>>();
+        let page = truth_page(&session, still);
+        let truth = page.and_then(|page| truth(&fixtures, page));
+        let mut cells = Vec::new();
+        let mut straightened = false;
+        for (index, straighten) in [false, true].into_iter().enumerate() {
+            let options = ReadOptions {
+                occluded: occluded.clone(),
+                straighten,
+                ..ReadOptions::default()
+            };
+            let (reading, timings) = pool
+                .full_read_timed(&image, 300, &metrics(), &options)
+                .expect("read");
+            totals[index] += timings.total().as_secs_f64();
+            straightened |= timings.straightened;
+            let body: Vec<String> = reading.body().map(OcrLine::text).collect();
+            let check = check_text(&reading);
+            if std::env::var("BOCR_REPLAY_DUMP").is_ok_and(|dump| dump == stem) {
+                println!("-- {stem} straighten={straighten}");
+                for line in &reading.ocr.lines {
+                    let b = line.bbox;
+                    println!(
+                        "   ({},{},{},{}) {}",
+                        b.left,
+                        b.top,
+                        b.right,
+                        b.bottom,
+                        line.text()
+                    );
+                }
+            }
+            cells.push(format!(
+                "{:3} {:3} {:>5} {:5.0}",
+                check.lines,
+                check.suspect_lines,
+                truth.as_ref().map_or_else(
+                    || "-".to_string(),
+                    |truth| format!("{:.1}", 100.0 * word_error_rate(truth, &body))
+                ),
+                timings.total().as_secs_f64() * 1000.0
+            ));
+        }
+        println!(
+            "{stem:>9} {:>4} | {} | {} | {}",
+            page.map_or_else(|| "-".to_string(), |p| p.to_string()),
+            cells[0],
+            cells[1],
+            if straightened { "yes" } else { "" }
+        );
+    }
+    println!(
+        "total read time: off {:.1} s, on {:.1} s",
+        totals[0], totals[1]
+    );
+}
+
+/// Slanted cut-outs (`fixtures/recorded/marriage-family-life/slanted`): file stem, session,
+/// still, the WER bound (percent) the full read must stay within (`None`: no truth) and the
+/// largest fraction of suspect lines (shots with a hand on the page have more).
+const SLANTED: &[(&str, &str, u32, Option<f32>, f32)] = &[
+    ("session-1-redetect-2", "session-1", 2, Some(2.0), 0.3),
+    ("session-1-redetect-11", "session-1", 11, Some(25.0), 0.35),
+    ("session-3-redetect-7", "session-3", 7, Some(40.0), 0.65),
+    ("session-3-redetect-8", "session-3", 8, None, 0.65),
+];
+
+fn slanted_reading(dir: &Path, stem: &str) -> Option<PageReading> {
+    let text = std::fs::read_to_string(dir.join(format!("slanted/{stem}.json"))).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+    Some(serde_json::from_value(value["reading"].clone()).expect("reading"))
+}
+
+/// The fragmented readings of slanted shots are recognized as fragmented, clean readings
+/// of the same pages are not (pure: no Tesseract).
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn slanted_readings_are_detected() {
+    let Some(dir) = fixtures() else {
+        return;
+    };
+    for (stem, ..) in SLANTED {
+        let Some(reading) = slanted_reading(&dir, stem) else {
+            continue;
+        };
+        assert!(
+            bocr_ocr::is_fragmented(&reading.ocr.lines, reading.ocr.width),
+            "{stem} should read as fragmented"
+        );
+    }
+    // (Stored still 14 is the old woven reading of a page with a neighbour strip: it is
+    // fragmented too.)
+    for still in [1, 3, 4, 7, 8, 15] {
+        let Some(reading) = stored(&dir, still) else {
+            continue;
+        };
+        assert!(
+            !bocr_ocr::is_fragmented(&reading.ocr.lines, reading.ocr.width),
+            "session-1 still {still} is a clean reading"
+        );
+    }
+}
+
+/// Slanted shots read whole once their rows are straightened (phone model `eng_fast`).
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn slanted_shots_read_whole() {
+    let Some(dir) = fixtures() else {
+        return;
+    };
+    let tessdata =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/android/generated/assets/tessdata");
+    if !tessdata.is_dir() {
+        eprintln!("skipping: no Android tessdata");
+        return;
+    }
+    let pool = OcrPool::new(OcrConfig {
+        tessdata_dir: Some(tessdata),
+        fast_language: "eng_fast".to_string(),
+        best_language: "eng_fast".to_string(),
+        workers: 1,
+    })
+    .expect("pool");
+    for &(stem, session, still, bound, suspect) in SLANTED {
+        let (Ok(bytes), Some(stored)) = (
+            std::fs::read(dir.join(format!("slanted/{stem}.jpg"))),
+            slanted_reading(&dir, stem),
+        ) else {
+            continue;
+        };
+        let image = bocr_vision::decode_image(&bytes).expect("decode");
+        let occluded = stored
+            .occluded
+            .iter()
+            .map(|b| bocr_vision_models::PixelRect {
+                left: u32::try_from(b.left.max(0)).unwrap_or(0),
+                top: u32::try_from(b.top.max(0)).unwrap_or(0),
+                right: u32::try_from(b.right.max(0)).unwrap_or(0),
+                bottom: u32::try_from(b.bottom.max(0)).unwrap_or(0),
+            })
+            .collect();
+        let options = ReadOptions {
+            occluded,
+            ..ReadOptions::default()
+        };
+        let (reading, timings) = pool
+            .full_read_timed(&image, 300, &metrics(), &options)
+            .expect("read");
+        let check = check_text(&reading);
+        let wer = truth_page(session, still)
+            .and_then(|page| truth(&dir, page))
+            .map(|truth| {
+                let body: Vec<String> = reading.body().map(OcrLine::text).collect();
+                100.0 * word_error_rate(&truth, &body)
+            });
+        println!(
+            "{stem}: {} lines, {} suspect, WER {wer:?}, straightened {}, {} ms",
+            check.lines,
+            check.suspect_lines,
+            timings.straightened,
+            timings.total().as_millis()
+        );
+        assert!(timings.straightened, "{stem}: rows were not straightened");
+        #[allow(clippy::cast_precision_loss)] // line counts
+        let fraction = check.suspect_lines as f32 / check.lines.max(1) as f32;
+        assert!(
+            fraction <= suspect,
+            "{stem}: {} of {} lines suspect",
+            check.suspect_lines,
+            check.lines
+        );
+        if let (Some(wer), Some(bound)) = (wer, bound) {
+            assert!(wer <= bound, "{stem}: WER {wer:.1}% above {bound}%");
+        }
+    }
+}

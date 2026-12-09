@@ -16,6 +16,22 @@ Tesseract engine pool, page-number parsing and page quality grading for bocr.
     Tesseract `variables`. `full_read_timed` also returns `ReadTimings` (prepare, first
     pass, column re-reads, interpretation).
 
+## Slanted and curled pages (`ReadOptions::straighten`, default on)
+
+When perspective or page curl is not fully corrected, rows slope by different amounts down
+the page and Tesseract's line finder (one skew per page) reads them in overlapping pieces:
+the same words two or three times at shifted positions, or lines spanning several rows.
+`is_fragmented` spots that after the first pass (words of different lines overlapping on
+the same spot, many lines taller than 2.2 word heights, or fitted rows drifting by more
+than a word height across the page). Only then rows are straightened and the page read
+again: first with rows traced from the image (vertical strips' darkness profiles matched
+by correlation and followed from the middle, no OCR needed), else with rows fitted on the
+first reading (slope and curvature changing down the page), and, if the result is still
+doubtful, refined with a flexible fit on the straightened reading. The reading with the
+fewest duplicate words and suspect lines wins; boxes are mapped back to page pixels.
+Layout analysis (rows, margins, layout suspects, grading) runs in a levelled frame when a
+reading's rows slope, so sloped line boxes do not overlap their neighbours.
+
 ## Speed
 
 Nearly all of a full read is LSTM recognition, which scales with the amount of text, not
