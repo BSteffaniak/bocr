@@ -279,3 +279,225 @@ fn replay_suspect_lines() {
     }
     println!("{suspect} of {lines} body lines suspect");
 }
+
+/// Shots with a typed truth page: (session, still, page).
+const TRUTH_SHOTS: &[(&str, u32, u32)] = &[
+    ("session-1", 1, 5),
+    ("session-1", 2, 5),
+    ("session-1", 3, 5),
+    ("session-1", 4, 5),
+    ("session-1", 5, 5),
+    ("session-1", 6, 5),
+    ("session-1", 7, 5),
+    ("session-1", 8, 5),
+    ("session-1", 10, 6),
+    ("session-1", 11, 6),
+    ("session-1", 12, 6),
+    ("session-1", 13, 6),
+    ("session-1", 14, 7),
+    ("session-1", 15, 7),
+    ("session-3", 2, 5),
+    ("session-3", 3, 5),
+    ("session-3", 4, 5),
+    ("session-3", 5, 5),
+    ("session-3", 6, 5),
+    ("session-3", 7, 6),
+    ("session-3", 9, 6),
+    ("session-3", 10, 6),
+    ("session-3", 11, 7),
+    ("session-3", 12, 7),
+];
+
+/// A speed/accuracy variant of the full read: model and read options.
+fn timing_variant(name: &str) -> Option<(&'static str, ReadOptions)> {
+    let base = ReadOptions::default();
+    let no_invert = || vec![("tessedit_do_invert".to_string(), "0".to_string())];
+    Some(match name {
+        "base" => ("eng", base),
+        "xh20" => (
+            "eng",
+            ReadOptions {
+                target_x_height: Some(20.0),
+                ..base
+            },
+        ),
+        "xh18" => (
+            "eng",
+            ReadOptions {
+                target_x_height: Some(18.0),
+                ..base
+            },
+        ),
+        "xh16" => (
+            "eng",
+            ReadOptions {
+                target_x_height: Some(16.0),
+                ..base
+            },
+        ),
+        "noinvert" => (
+            "eng",
+            ReadOptions {
+                variables: no_invert(),
+                ..base
+            },
+        ),
+        "block" => (
+            "eng",
+            ReadOptions {
+                layout: PageLayout::SingleBlock,
+                ..base
+            },
+        ),
+        "nocol" => (
+            "eng",
+            ReadOptions {
+                split_columns: false,
+                ..base
+            },
+        ),
+        "colcut" => (
+            "eng",
+            ReadOptions {
+                reread_columns: false,
+                ..base
+            },
+        ),
+        "fast-colcut" => (
+            "eng_fast",
+            ReadOptions {
+                reread_columns: false,
+                ..base
+            },
+        ),
+        "fast-xh20-colcut" => (
+            "eng_fast",
+            ReadOptions {
+                reread_columns: false,
+                target_x_height: Some(20.0),
+                ..base
+            },
+        ),
+        "fast" => ("eng_fast", base),
+        "fast-noinvert" => (
+            "eng_fast",
+            ReadOptions {
+                variables: no_invert(),
+                ..base
+            },
+        ),
+        _ => return None,
+    })
+}
+
+/// Speed profile of full reads on real pages (single-threaded, release), per variant:
+/// time split (prepare, first pass, column re-reads, interpretation), quick margin pass and
+/// WER per truth page. Uses the Android traineddata (`apps/android/generated/assets/
+/// tessdata`) when present. `BOCR_TIMING_VARIANTS=base,xh20,...` (default `base`).
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn recorded_timing() {
+    let Some(dir) = fixtures() else {
+        return;
+    };
+    let tessdata =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/android/generated/assets/tessdata");
+    let tessdata = tessdata.is_dir().then_some(tessdata);
+    let variants = std::env::var("BOCR_TIMING_VARIANTS").unwrap_or_else(|_| "base".into());
+    let images: Vec<(&str, u32, u32, bocr_vision_models::GrayImage)> = TRUTH_SHOTS
+        .iter()
+        .filter_map(|&(session, still, page)| {
+            let bytes =
+                std::fs::read(dir.join(format!("{session}/page-{still}-single.jpg"))).ok()?;
+            Some((
+                session,
+                still,
+                page,
+                bocr_vision::decode_image(&bytes).expect("decode"),
+            ))
+        })
+        .collect();
+    println!(
+        "\n{:<14} {:>6} {:>6} {:>6} {:>6} {:>6} {:>5} {:>6} | WER% s1: p5 p6 p7 | s3: p5 p6 p7 | all",
+        "variant", "total", "prep", "first", "cols", "interp", "colrd", "quick"
+    );
+    for name in variants.split(',') {
+        let Some((language, options)) = timing_variant(name) else {
+            println!("unknown variant {name}");
+            continue;
+        };
+        let pool = OcrPool::new(OcrConfig {
+            tessdata_dir: tessdata.clone(),
+            fast_language: if tessdata.is_some() {
+                "eng_fast"
+            } else {
+                "eng"
+            }
+            .to_string(),
+            best_language: if tessdata.is_some() { language } else { "eng" }.to_string(),
+            workers: 1,
+        })
+        .expect("pool");
+        pool.warm_up().expect("warm up");
+        let mut sums = [0.0_f64; 7];
+        let mut wer: std::collections::BTreeMap<(&str, u32), (f32, u32)> =
+            std::collections::BTreeMap::new();
+        for (session, still, page, image) in &images {
+            let quick = std::time::Instant::now();
+            pool.quick_read(image, 300).expect("quick");
+            sums[6] += quick.elapsed().as_secs_f64();
+            let (reading, timings) = pool
+                .full_read_timed(image, 300, &metrics(), &options)
+                .expect("read");
+            sums[0] += timings.total().as_secs_f64();
+            sums[1] += timings.prepare.as_secs_f64();
+            sums[2] += timings.first_pass.as_secs_f64();
+            sums[3] += timings.columns.as_secs_f64();
+            sums[4] += timings.interpret.as_secs_f64();
+            sums[5] += f64::from(timings.column_reads);
+            if std::env::var("BOCR_TIMING_DUMP").is_ok() {
+                println!(
+                    "  {session} still {still:2}: {:5.0} ms (first {:5.0}, cols {:5.0} x{})",
+                    timings.total().as_secs_f64() * 1000.0,
+                    timings.first_pass.as_secs_f64() * 1000.0,
+                    timings.columns.as_secs_f64() * 1000.0,
+                    timings.column_reads
+                );
+            }
+            if let Some(truth) = truth(&dir, *page) {
+                let body: Vec<String> = reading.body().map(OcrLine::text).collect();
+                let entry = wer.entry((session, *page)).or_default();
+                entry.0 += word_error_rate(&truth, &body);
+                entry.1 += 1;
+            }
+        }
+        let n = images.len().max(1) as f64;
+        let ms = |i: usize| sums[i] / n * 1000.0;
+        let mean = |session: &str, page: u32| {
+            wer.get(&(session, page)).map_or_else(
+                || "  -".to_string(),
+                |(sum, count)| format!("{:4.1}", 100.0 * sum / *count as f32),
+            )
+        };
+        let (all_sum, all_count) = wer
+            .values()
+            .fold((0.0, 0), |(s, c), (sum, count)| (s + sum, c + count));
+        println!(
+            "{name:<14} {:6.0} {:6.0} {:6.0} {:6.0} {:6.0} {:5.2} {:6.0} | {} {} {} | {} {} {} | {:4.2}",
+            ms(0),
+            ms(1),
+            ms(2),
+            ms(3),
+            ms(4),
+            sums[5] / n,
+            ms(6),
+            mean("session-1", 5),
+            mean("session-1", 6),
+            mean("session-1", 7),
+            mean("session-3", 5),
+            mean("session-3", 6),
+            mean("session-3", 7),
+            100.0 * all_sum / all_count.max(1) as f32,
+        );
+    }
+}

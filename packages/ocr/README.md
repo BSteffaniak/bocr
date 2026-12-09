@@ -12,7 +12,22 @@ Tesseract engine pool, page-number parsing and page quality grading for bocr.
   * `full_read(&GrayImage, ppi, &FrameMetrics) -> PageReading`: best engine, single
     column segmentation, then `interpret`. ~2-2.5 s for an 1800x2700 page on the host.
   * `full_read_with(.., &ReadOptions)`: text-size normalization, layout, occluder boxes
-    (`occluded`) and the two-column safety net (`split_columns`).
+    (`occluded`), the two-column safety net (`split_columns`, `reread_columns`) and
+    Tesseract `variables`. `full_read_timed` also returns `ReadTimings` (prepare, first
+    pass, column re-reads, interpretation).
+
+## Speed
+
+Nearly all of a full read is LSTM recognition, which scales with the amount of text, not
+the image size (rescaling to an x-height of 20/18/16 px saved 5-15% and cost accuracy;
+`tessedit_do_invert=0` and single-block segmentation saved nothing). The model is the
+lever: `eng_fast` (int8 LSTM) as the full-read language reads a page 2.2x faster than
+`eng` (tessdata_best) with the same accuracy on the recorded pages and the synthetic
+evaluation (`cargo test -p bocr_ocr --release --test recorded -- --ignored
+recorded_timing`, `BOCR_TIMING_VARIANTS=base,fast`; eval `BOCR_EVAL_LANGUAGE=eng_fast`).
+The column safety net costs a second pass only when a column gap is found (real
+neighbour strips); cutting the first reading at the gap instead (`reread_columns: false`)
+is free but leaves woven lines (+2.6 WER points on such pages).
   * `full_ocr` (OCR only), `warm_up` (create engines ahead of time), `workers`.
 * `OcrConfig { tessdata_dir, fast_language, best_language, workers }`: `None` tessdata uses
   the embedded `eng` (tessdata_best). On Android use `fast_language = "eng_fast"` with a

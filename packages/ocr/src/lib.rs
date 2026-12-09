@@ -45,7 +45,9 @@ pub use occlusion::{
     ADJACENT_HEIGHTS, MIN_COVERED, OCCLUDER_PAD_HEIGHTS, SOUND_CONFIDENCE, TRUSTED_COVER,
     apply_occlusion, mark_edge_cuts, trusted_occluders,
 };
-pub use pool::{JUNK_CONFIDENCE, OcrPool, PageLayout, QUICK_STRIP, ReadOptions, TARGET_X_HEIGHT};
+pub use pool::{
+    JUNK_CONFIDENCE, OcrPool, PageLayout, QUICK_STRIP, ReadOptions, ReadTimings, TARGET_X_HEIGHT,
+};
 pub use quality::{
     ACCEPTABLE_SCORE, BLURRY_SHARPNESS, GARBLED_RATIO, GLARE_FRACTION, GOOD_SCORE,
     LITTLE_TEXT_WORDS, LOW_CONFIDENCE, MIN_CHECKED_LEN, SUSPECT_LINES_GARBLED, SUSPECT_LINES_POOR,

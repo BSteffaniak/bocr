@@ -383,6 +383,53 @@ pub fn find_split(lines: &[OcrLine], width: u32, height: u32) -> Option<ColumnSp
     Some(split)
 }
 
+/// The first reading's lines cut at `split`'s gap, without re-reading: each line's words
+/// left and right of the gap (by word centre) become separate lines, the dropped column's
+/// words are removed, and the kept columns follow each other (left column first).
+#[must_use]
+pub fn partition(lines: Vec<OcrLine>, split: &ColumnSplit) -> Vec<OcrLine> {
+    let centre_at = |y: i32| {
+        let index = usize::try_from(y.max(0))
+            .unwrap_or(0)
+            .min(split.gap.len().saturating_sub(1));
+        split
+            .gap
+            .get(index)
+            .map_or(0, |(left, right)| i32::midpoint(*left, *right))
+    };
+    let mut left_lines = Vec::new();
+    let mut right_lines = Vec::new();
+    for line in lines {
+        let (left, right): (Vec<OcrWord>, Vec<OcrWord>) =
+            line.words.iter().cloned().partition(|word| {
+                i32::midpoint(word.bbox.left, word.bbox.right) < centre_at(centre_y(word))
+            });
+        for (words, keep, out) in [
+            (left, split.keep_left, &mut left_lines),
+            (right, split.keep_right, &mut right_lines),
+        ] {
+            if !keep || words.is_empty() {
+                continue;
+            }
+            let bbox = words
+                .iter()
+                .skip(1)
+                .fold(words[0].bbox, |acc, word| acc.union(&word.bbox));
+            #[allow(clippy::cast_precision_loss)] // word counts are small
+            let confidence =
+                words.iter().map(|word| word.confidence).sum::<f32>() / words.len() as f32;
+            out.push(OcrLine {
+                words,
+                confidence,
+                bbox,
+                ..line.clone()
+            });
+        }
+    }
+    left_lines.extend(right_lines);
+    left_lines
+}
+
 /// A copy of `image` with the column on the other side of `split`'s gap painted in paper
 /// colour (each row's upper-quartile brightness of the kept side, smoothed over nearby
 /// rows): `keep_left` keeps the column left of the gap.

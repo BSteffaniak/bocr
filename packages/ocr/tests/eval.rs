@@ -24,6 +24,8 @@
 //!   the others isolate one change each (`gray`, `oracle-ppi`, `gray-xh`, `gray-xh-up`,
 //!   `gray-auto`, `gray-col`, `gray-block`, `gray-col-up`, `bin-col`, `new-blind`: no
 //!   occluder boxes, `new-nocol`: no column split, `new-auto`: automatic layout).
+//! * `BOCR_EVAL_LANGUAGE=eng_fast` reads with that model from the Android tessdata
+//!   directory instead of the embedded `eng`
 //! * `BOCR_EVAL_FILTER=crop` only runs degradations whose name contains the text
 //! * `BOCR_EVAL_PAGES=2` pages per degradation
 //! * `BOCR_EVAL_DUMP=1` prints every OCR line with its truth CER and suspect flag
@@ -462,6 +464,26 @@ fn variants() -> Vec<Variant> {
     ]
 }
 
+/// Pool configuration: the embedded `eng` model, or with `BOCR_EVAL_LANGUAGE=<language>`
+/// that model from the Android tessdata directory (`eng_fast`, `eng`).
+fn eval_config(workers: usize) -> OcrConfig {
+    match std::env::var("BOCR_EVAL_LANGUAGE") {
+        Ok(language) => OcrConfig {
+            tessdata_dir: Some(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../apps/android/generated/assets/tessdata"),
+            ),
+            fast_language: "eng_fast".to_string(),
+            best_language: language,
+            workers,
+        },
+        Err(_) => OcrConfig {
+            workers,
+            ..OcrConfig::default()
+        },
+    }
+}
+
 struct Job {
     degradation: Degradation,
     page_seed: u64,
@@ -725,11 +747,7 @@ fn ocr_accuracy_on_simulated_photos() {
             }
         }
     }
-    let pool = OcrPool::new(OcrConfig {
-        workers: threads,
-        ..OcrConfig::default()
-    })
-    .expect("pool");
+    let pool = OcrPool::new(eval_config(threads)).expect("pool");
     let started = Instant::now();
     let queue = Mutex::new(jobs.into_iter().enumerate().collect::<Vec<_>>());
     let results = Mutex::new(Vec::new());
@@ -1014,11 +1032,7 @@ fn multi_shot_fusion_on_simulated_photos() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
-    let pool = OcrPool::new(OcrConfig {
-        workers: 12,
-        ..OcrConfig::default()
-    })
-    .expect("pool");
+    let pool = OcrPool::new(eval_config(12)).expect("pool");
     struct Row {
         case: &'static str,
         single: Vec<(Errors, bool)>,

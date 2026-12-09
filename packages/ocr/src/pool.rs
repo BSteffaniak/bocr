@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bcode_tesseract_ocr::{
     BoundingBox, DetailedOptions, DetailedPage, ImageView, InitOptions, PageSegMode,
@@ -441,7 +441,25 @@ impl OcrPool {
         metrics: &FrameMetrics,
         options: &ReadOptions,
     ) -> Result<PageReading, OcrError> {
-        let ocr = self.full_ocr_with(page, ppi, options)?;
+        self.full_read_timed(page, ppi, metrics, options)
+            .map(|(reading, _)| reading)
+    }
+
+    /// [`Self::full_read_with`], also returning where the time went.
+    ///
+    /// # Errors
+    ///
+    /// * [`OcrError::InvalidImage`] if the image is empty or inconsistent
+    /// * [`OcrError::Tesseract`] if engine creation or recognition fails
+    pub fn full_read_timed(
+        &self,
+        page: &GrayImage,
+        ppi: u32,
+        metrics: &FrameMetrics,
+        options: &ReadOptions,
+    ) -> Result<(PageReading, ReadTimings), OcrError> {
+        let (ocr, mut timings) = self.full_ocr_timed(page, ppi, options)?;
+        let started = Instant::now();
         let occluded: Vec<BBox> = options
             .occluded
             .iter()
@@ -452,7 +470,9 @@ impl OcrPool {
                 bottom: i32::try_from(rect.bottom).unwrap_or(i32::MAX),
             })
             .collect();
-        Ok(interpret_with(ocr, metrics, &occluded))
+        let reading = interpret_with(ocr, metrics, &occluded);
+        timings.interpret = started.elapsed();
+        Ok((reading, timings))
     }
 
     /// Full-page OCR with default [`ReadOptions`], without interpretation.
@@ -478,12 +498,25 @@ impl OcrPool {
         ppi: u32,
         options: &ReadOptions,
     ) -> Result<PageOcr, OcrError> {
+        self.full_ocr_timed(page, ppi, options).map(|(ocr, _)| ocr)
+    }
+
+    fn full_ocr_timed(
+        &self,
+        page: &GrayImage,
+        ppi: u32,
+        options: &ReadOptions,
+    ) -> Result<(PageOcr, ReadTimings), OcrError> {
         let started = Instant::now();
         image_view(page)?;
         let prepared = prepare(page, ppi, options);
         let image = image_view(prepared.image.as_ref())?;
+        let mut timings = ReadTimings {
+            prepare: started.elapsed(),
+            ..ReadTimings::default()
+        };
         let engine = self.full.checkout()?;
-        let waited = started.elapsed();
+        let waited = started.elapsed().saturating_sub(timings.prepare);
         let recognize = |image: ImageView<'_>| -> Result<Vec<OcrLine>, OcrError> {
             Ok(convert_lines(engine.recognize_detailed(
                 image,
@@ -491,28 +524,34 @@ impl OcrPool {
                     page_seg_mode: Some(options.layout.mode()),
                     source_ppi: self::ppi(prepared.ppi),
                     rectangle: None,
-                    variables: Vec::new(),
+                    variables: options.variables.clone(),
                 },
             )?))
         };
+        let pass = Instant::now();
         let mut lines = recognize(image)?;
-        let mut columns = 1;
+        timings.first_pass = pass.elapsed();
         let split = if options.split_columns {
             crate::columns::find_split(&lines, prepared.image.width, prepared.image.height)
         } else {
             None
         };
         if let Some(split) = split {
-            let mut merged = Vec::new();
-            columns = 0;
-            for (keep, left) in [(split.keep_left, true), (split.keep_right, false)] {
-                if keep {
-                    let masked = crate::columns::mask(prepared.image.as_ref(), &split, left);
-                    merged.extend(recognize(image_view(&masked)?)?);
-                    columns += 1;
+            let pass = Instant::now();
+            if options.reread_columns {
+                let mut merged = Vec::new();
+                for (keep, left) in [(split.keep_left, true), (split.keep_right, false)] {
+                    if keep {
+                        let masked = crate::columns::mask(prepared.image.as_ref(), &split, left);
+                        merged.extend(recognize(image_view(&masked)?)?);
+                        timings.column_reads += 1;
+                    }
                 }
+                lines = merged;
+            } else {
+                lines = crate::columns::partition(lines, &split);
             }
-            lines = merged;
+            timings.columns = pass.elapsed();
         }
         drop(engine);
         if (prepared.scale - 1.0).abs() > f32::EPSILON {
@@ -524,20 +563,50 @@ impl OcrPool {
             }
         }
         log::debug!(
-            "ocr.full_read lines={} columns={columns} x_height={:?} scale={:.2} ppi={} wait_ms={} ms={}",
+            "ocr.full_read lines={} column_reads={} x_height={:?} scale={:.2} ppi={} wait_ms={} prepare_ms={} first_ms={} columns_ms={} ms={}",
             lines.len(),
+            timings.column_reads,
             prepared.x_height,
             prepared.scale,
             prepared.ppi,
             waited.as_millis(),
+            timings.prepare.as_millis(),
+            timings.first_pass.as_millis(),
+            timings.columns.as_millis(),
             started.elapsed().as_millis()
         );
-        Ok(PageOcr {
-            width: page.width,
-            height: page.height,
-            mean_confidence: mean_word_confidence(&lines),
-            lines,
-        })
+        Ok((
+            PageOcr {
+                width: page.width,
+                height: page.height,
+                mean_confidence: mean_word_confidence(&lines),
+                lines,
+            },
+            timings,
+        ))
+    }
+}
+
+/// Where the time of one full read went (engine checkout waits excluded).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadTimings {
+    /// Measuring and rescaling the page.
+    pub prepare: Duration,
+    /// The first Tesseract pass over the whole page.
+    pub first_pass: Duration,
+    /// Re-reading columns after a column gap was found ([`ReadOptions::split_columns`]).
+    pub columns: Duration,
+    /// Number of column re-reads (0 without a column gap).
+    pub column_reads: u32,
+    /// Layout interpretation and grading.
+    pub interpret: Duration,
+}
+
+impl ReadTimings {
+    /// Total time of the read.
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        self.prepare + self.first_pass + self.columns + self.interpret
     }
 }
 
@@ -563,6 +632,11 @@ pub struct ReadOptions {
     /// neighbour strip (default true). Costs one or two extra reads, only when a column gap
     /// is found.
     pub split_columns: bool,
+    /// After a column gap is found, re-read each kept column on its own (`true`), or cut
+    /// the first reading's lines at the gap (`false`, no extra Tesseract pass).
+    pub reread_columns: bool,
+    /// Tesseract variables set for the read (default none).
+    pub variables: Vec<(String, String)>,
 }
 
 /// Page segmentation for the full read.
@@ -596,6 +670,8 @@ impl Default for ReadOptions {
             layout: PageLayout::SingleColumn,
             occluded: Vec::new(),
             split_columns: true,
+            reread_columns: true,
+            variables: Vec::new(),
         }
     }
 }
@@ -611,6 +687,8 @@ impl ReadOptions {
             layout: PageLayout::Auto,
             occluded: Vec::new(),
             split_columns: false,
+            reread_columns: true,
+            variables: Vec::new(),
         }
     }
 }
