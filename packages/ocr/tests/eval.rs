@@ -906,6 +906,7 @@ fn observation(id: i64, reading: &PageReading) -> bocr_ordering_models::Observat
         grade: reading.quality.grade,
         occluded: reading.occluded.clone(),
         page_size: (reading.ocr.width, reading.ocr.height),
+        pipeline_version: 0,
     }
 }
 

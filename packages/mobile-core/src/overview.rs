@@ -94,6 +94,7 @@ pub fn to_observation(stored: &StoredObservation) -> Option<Observation> {
         grade: reading.quality.grade,
         occluded: reading.occluded.clone(),
         page_size: (reading.ocr.width, reading.ocr.height),
+        pipeline_version: reading.pipeline_version,
     })
 }
 

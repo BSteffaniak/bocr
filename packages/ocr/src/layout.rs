@@ -719,6 +719,7 @@ pub fn interpret_with(mut ocr: PageOcr, metrics: &FrameMetrics, occluded: &[BBox
         quality,
         ocr,
         occluded: occluded.to_vec(),
+        pipeline_version: 0,
     }
 }
 

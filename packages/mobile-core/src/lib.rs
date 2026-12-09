@@ -22,5 +22,5 @@ pub use app::{App, AppConfig, BookListing, ExportFormat, PageDetail, Shot, now_m
 pub use error::{CoreError, Result};
 pub use events::ScanEvent;
 pub use overview::{Coverage, CoverageCell, CoverageState, Derived};
-pub use scan::{FrameFeedback, ScanSession};
+pub use scan::{FrameFeedback, PIPELINE_VERSION, ScanSession};
 pub use voices::{Voice, speakers};

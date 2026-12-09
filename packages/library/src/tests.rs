@@ -52,6 +52,7 @@ fn reading() -> PageReading {
             issues: vec![],
         },
         occluded: Vec::new(),
+        pipeline_version: 0,
     }
 }
 

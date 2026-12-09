@@ -58,6 +58,7 @@ fn observation_in(dir: &Path, sessions: &str, trigger: u32) -> Option<Observatio
         grade: reading.quality.grade,
         occluded: reading.occluded.clone(),
         page_size: (reading.ocr.width, reading.ocr.height),
+        pipeline_version: 0,
     })
 }
 

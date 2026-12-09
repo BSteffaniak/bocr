@@ -455,6 +455,7 @@ mod tests {
                     issues: Vec::new(),
                 },
                 occluded: Vec::new(),
+                pipeline_version: 0,
             })
         }
 

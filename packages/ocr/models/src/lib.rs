@@ -315,6 +315,11 @@ pub struct PageReading {
     /// words there were dropped rather than misread.
     #[serde(default)]
     pub occluded: Vec<BBox>,
+    /// Version of the processing pipeline (vision + OCR) that produced this
+    /// reading; 0 for readings stored before versions existed. Readings from
+    /// older pipelines are re-read or outranked by newer shots of the page.
+    #[serde(default)]
+    pub pipeline_version: u32,
 }
 
 impl PageReading {

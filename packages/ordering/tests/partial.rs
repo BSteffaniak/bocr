@@ -357,6 +357,7 @@ fn unlabeled(id: i64, lines: &[String]) -> Observation {
         grade: QualityGrade::Good,
         occluded: Vec::new(),
         page_size: (0, 0),
+        pipeline_version: 0,
     }
 }
 

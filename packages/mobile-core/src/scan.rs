@@ -78,9 +78,12 @@ impl PageReader for OcrReader {
             occluded: occluded.to_vec(),
             ..bocr_ocr::ReadOptions::default()
         };
-        self.0
+        let mut reading = self
+            .0
             .full_read_with(page, ppi, metrics, &options)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        reading.pipeline_version = PIPELINE_VERSION;
+        Ok(reading)
     }
 
     fn workers(&self) -> usize {
@@ -691,6 +694,13 @@ impl ScanSession {
         }
     }
 }
+
+/// Version of the still-processing and OCR pipeline, recorded on every reading.
+///
+/// Bump it whenever vision or OCR changes what a reading contains: shots read
+/// by an older version are re-read from their stored images, or outranked by
+/// newer shots of the same page.
+pub const PIPELINE_VERSION: u32 = 1;
 
 /// Width at which a still is compared with the preview that triggered it.
 const CHECK_WIDTH: u32 = 480;

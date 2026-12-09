@@ -860,6 +860,7 @@ impl Simulator<'_> {
             grade: Self::grade(quality),
             occluded: Vec::new(),
             page_size: (0, 0),
+            pipeline_version: 0,
         };
         let id = 1000 + i64::try_from(self.seq).unwrap_or(0) * 3;
         if misread {
@@ -1057,6 +1058,7 @@ impl Simulator<'_> {
                 grade: QualityGrade::Poor,
                 occluded: Vec::new(),
                 page_size: (0, 0),
+                pipeline_version: 0,
             },
             None,
         );
@@ -1210,6 +1212,7 @@ pub fn crop_page(
         grade: QualityGrade::Acceptable,
         occluded: Vec::new(),
         page_size: (0, 0),
+        pipeline_version: 0,
     }
 }
 
@@ -1524,6 +1527,7 @@ pub fn hand_shot(
             u32::try_from(width).unwrap_or(0),
             u32::try_from(height).unwrap_or(0),
         ),
+        pipeline_version: 0,
     }
 }
 

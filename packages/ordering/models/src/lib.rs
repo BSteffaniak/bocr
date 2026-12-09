@@ -64,6 +64,11 @@ pub struct Observation {
     /// (`(0, 0)`: unknown).
     #[serde(default)]
     pub page_size: (u32, u32),
+    /// Version of the pipeline that read this shot (0: unknown / oldest). When
+    /// a page has shots from the newest version present on it, older shots
+    /// still count for identity but not for its text.
+    #[serde(default)]
+    pub pipeline_version: u32,
 }
 
 impl Observation {

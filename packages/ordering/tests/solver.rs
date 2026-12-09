@@ -125,6 +125,7 @@ fn manual(id: i64, side: SpreadSide, still: i64, label: Option<u32>, text: &str)
         grade: QualityGrade::Good,
         occluded: Vec::new(),
         page_size: (0, 0),
+        pipeline_version: 0,
     }
 }
 
