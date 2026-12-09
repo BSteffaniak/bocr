@@ -415,11 +415,16 @@ impl PageSink for SessionState {
         // Judged on the page with all its shots so far: one partial shot is
         // fine when others cover the rest.
         // Lines still unreadable after fusing every shot of the page.
-        let unclear_lines = slot.map_or_else(
-            || bocr_ocr::check_text(&reading).suspect_lines,
-            |slot| slot.suspect_lines,
-        );
         let coverage = slot.map(|slot| overview::page_coverage(&derived, slot));
+        // Lines still unreadable: on a done page, those seen clearly but
+        // misread in every shot (another photo will not fix them).
+        let unclear_lines = match (&coverage, slot) {
+            (Some(coverage), _) if coverage.done => {
+                u32::try_from(coverage.unreadable_lines.len()).unwrap_or(u32::MAX)
+            }
+            (_, Some(slot)) => slot.suspect_lines,
+            _ => bocr_ocr::check_text(&reading).suspect_lines,
+        };
         let completeness = slot.and_then(|slot| overview::page_completeness(&derived, slot));
         let complete = coverage.as_ref().map_or_else(
             || bocr_ocr::check_text(&reading).is_clean(),
@@ -841,7 +846,7 @@ impl ScanSession {
 /// Bump it whenever vision or OCR changes what a reading contains: shots read
 /// by an older version are re-read from their stored images, or outranked by
 /// newer shots of the same page.
-pub const PIPELINE_VERSION: u32 = 3;
+pub const PIPELINE_VERSION: u32 = 4;
 
 /// Width at which a still is compared with the preview that triggered it.
 const CHECK_WIDTH: u32 = 480;

@@ -90,6 +90,11 @@ pub struct CaptureConfig {
     pub pan_fraction: f32,
     /// No text in view this long means the page left the view.
     pub no_text_ms: u64,
+    /// A region more covered than this (fraction of its text area hidden) is
+    /// never captured automatically: nothing useful is visible. Real
+    /// hand-on-page shots were 0.08-0.35; stray shots of the floor or a desk
+    /// mistaken for a page were 0.57-0.69.
+    pub max_capture_occlusion: f32,
 }
 
 impl Default for CaptureConfig {
@@ -112,6 +117,7 @@ impl Default for CaptureConfig {
             burst_gap_ms: 500,
             pan_fraction: 0.2,
             no_text_ms: 300,
+            max_capture_occlusion: 0.5,
             max_retries: 2,
             still_timeout_ms: 8_000,
             max_pending_stills: 2,
@@ -597,10 +603,11 @@ impl CaptureController {
             .regions
             .iter()
             .any(|region| blocking_hint(region).is_some());
-        let has_text = analysis
-            .regions
-            .iter()
-            .any(|region| region.metrics.text_density >= self.config.min_text_density);
+        // Worth a photo: some text in view that is not mostly hidden.
+        let has_text = analysis.regions.iter().any(|region| {
+            region.metrics.text_density >= self.config.min_text_density
+                && region.metrics.occlusion <= self.config.max_capture_occlusion
+        });
         let settled = steady && steady_for >= self.config.settle_ms && !blocked && has_text;
         let retry = !moved && self.retry_due(now);
         let backlogged = self.backlog >= self.config.max_backlog;
@@ -1351,5 +1358,26 @@ mod tests {
             controller.on_frame(&single(932, 1)).regions[0].state,
             RegionState::Accepted { .. }
         ));
+    }
+
+    #[test]
+    fn a_view_that_is_mostly_hidden_is_not_captured() {
+        let mut controller = CaptureController::new(config());
+        let make = |t: u64| {
+            let mut analysis = single(t, 1);
+            analysis.regions[0].metrics.occlusion = 0.6;
+            analysis
+        };
+        assert_eq!(
+            run(&mut controller, 0, 1_500, make, true),
+            Vec::<u64>::new()
+        );
+        // A hand covering a third of the page is a normal shot.
+        let partly = |t: u64| {
+            let mut analysis = single(t, 1);
+            analysis.regions[0].metrics.occlusion = 0.3;
+            analysis
+        };
+        assert_eq!(run(&mut controller, 1_500, 2_300, partly, true).len(), 1);
     }
 }

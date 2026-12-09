@@ -137,10 +137,16 @@ class ScanViewModel(
                 val page = event.label?.let { "p. $it" } ?: "Page"
                 if (event.complete) {
                     haptic(VibrationEffect.EFFECT_TICK)
+                    // Lines every photo saw clearly but none could read: done, but worth a look.
+                    val note = when (event.unclearLines) {
+                        0u -> ""
+                        1u -> " — 1 line may be wrong"
+                        else -> " — ${event.unclearLines} lines may be wrong"
+                    }
                     when {
-                        event.duplicate && event.improved -> chip("$page improved ✓", ChipTone.Good)
-                        event.duplicate -> chip("$page ✓ (already had it)", ChipTone.Good)
-                        else -> chip("$page ✓", ChipTone.Good)
+                        event.duplicate && event.improved -> chip("$page improved ✓$note", ChipTone.Good)
+                        event.duplicate -> chip("$page ✓ (already had it)$note", ChipTone.Good)
+                        else -> chip("$page ✓$note", ChipTone.Good)
                     }
                 } else if (event.unclearLines > 0u && (event.completenessPercent?.toInt() ?: 100) >= 90) {
                     // All there, but some lines didn't read: another, steadier shot fixes them.
