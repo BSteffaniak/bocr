@@ -52,6 +52,7 @@ fn build(slots: Vec<Slot>) -> (OrderedBook, BookText) {
     let book = OrderedBook {
         slots,
         issues: Vec::new(),
+        unplaced: Vec::new(),
     };
     let text = reconstruct(&book, "Test Book", Some("A. Writer"), &BTreeMap::new());
     (book, text)
@@ -418,6 +419,7 @@ fn edits_override_page_text() {
             page(2, 2, &["Second page here."]),
         ],
         issues: Vec::new(),
+        unplaced: Vec::new(),
     };
     let edits = BTreeMap::from([(1, "The quick fox.\n  Edited   second line.".to_owned())]);
     let text = reconstruct(&book, "T", None, &edits);

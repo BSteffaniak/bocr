@@ -173,6 +173,9 @@ pub struct Fingerprint {
     /// confidence below [`NOISY_LINE_CONFIDENCE`] (a hand's shadow, a curl,
     /// blur) — so that a misread third of its words is expected.
     pub noisy: Vec<bool>,
+    /// Whether the shot is mostly unreadable ([`is_unreadable`]); its printed
+    /// number is then ignored (`label` is `None`).
+    pub unreadable: bool,
     /// Per entry of `words`: whether the word was read with confidence below
     /// [`UNSURE_WORD_CONFIDENCE`] (likely misread).
     pub unsure: Vec<bool>,
@@ -230,6 +233,7 @@ impl Fingerprint {
     /// Computes the fingerprint of `observation`.
     #[must_use]
     pub fn new(observation: &Observation) -> Self {
+        let unreadable = is_unreadable(observation);
         let count: usize = observation.body.iter().map(|line| line.words.len()).sum();
         let mut words: Vec<u64> = Vec::with_capacity(count);
         let mut fuzzy: Vec<u64> = Vec::with_capacity(count);
@@ -306,10 +310,14 @@ impl Fingerprint {
             shingles3,
             sample3,
             minhash,
+            // A mostly unreadable shot's page number is no evidence either
+            // (a smeared margin read as some digit).
             label: observation
                 .printed_number
                 .as_ref()
+                .filter(|_| !unreadable)
                 .map(|number| (number.label, confidence_milli(number.confidence))),
+            unreadable,
             header,
             words,
             fuzzy,
@@ -746,6 +754,86 @@ fn same_lines(a: &Fingerprint, b: &Fingerprint) -> Vec<(u32, u32, u32, u8)> {
 /// shared text past their best chain (see [`Overlap`]'s divergence veto).
 const RUN_PAIRED_WORDS: u32 = 3;
 
+/// Share of a shot's body lines that must be unreadable for the shot to be
+/// mostly unreadable (see [`is_unreadable`]).
+pub const UNREADABLE_SHARE: f32 = 0.35;
+
+/// Badness ([`bocr_lexicon::LineAssessment::badness`]) above which a line is
+/// unreadable (mostly garbage, not one damaged word or a rare name).
+pub const UNREADABLE_LINE_BADNESS: f32 = 0.3;
+
+/// Fewest body lines of a mostly unreadable shot: shots with fewer (blank
+/// pages, illustrations, a heading) never are.
+pub const UNREADABLE_MIN_LINES: usize = 6;
+
+/// Printed-number confidence that keeps a shot from being mostly
+/// unreadable (a page whose number was read with certainty is a page).
+pub const UNREADABLE_LABEL_CONFIDENCE: f32 = 0.9;
+
+/// Line confidence (0-100) at or above which a line counts as readable
+/// without checking its words.
+const READABLE_LINE_CONFIDENCE: f32 = 70.0;
+
+/// Whether `observation` is mostly unreadable (heavy smear, blur or curl).
+///
+/// It is with at least [`UNREADABLE_MIN_LINES`] body lines, at least
+/// [`UNREADABLE_SHARE`] of them unreadable — read below
+/// [`READABLE_LINE_CONFIDENCE`] and mostly garbage (badness by
+/// [`bocr_lexicon::assess_line`] above [`UNREADABLE_LINE_BADNESS`]; a line
+/// with one damaged word or a rare name is readable; layout problems such
+/// as holes beside a hand are not garbage) — and no page number read with confidence
+/// [`UNREADABLE_LABEL_CONFIDENCE`]. Lines cut by a hand are not
+/// unreadable: hand shots of a page are normal.
+///
+/// Such a shot never makes a page of its own: it joins a page by its text,
+/// or [`crate::solve`] sets it aside (`OrderedBook::unplaced`).
+#[must_use]
+pub fn is_unreadable(observation: &Observation) -> bool {
+    let lines = observation.body.len();
+    if lines < UNREADABLE_MIN_LINES
+        || observation
+            .printed_number
+            .as_ref()
+            .is_some_and(|number| number.confidence >= UNREADABLE_LABEL_CONFIDENCE)
+    {
+        return false;
+    }
+    // Bad lines needed; lines read confidently and not layout-suspect are
+    // readable without assessing their words (cheap check first).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )] // Small line counts.
+    let needed = (lines as f32 * UNREADABLE_SHARE).ceil() as usize;
+    let candidates: Vec<&bocr_ocr_models::OcrLine> = observation
+        .body
+        .iter()
+        .filter(|line| line.confidence < READABLE_LINE_CONFIDENCE)
+        .collect();
+    if candidates.len() < needed {
+        return false;
+    }
+    let mut bad = 0;
+    for (index, line) in candidates.iter().enumerate() {
+        let unreadable = bocr_lexicon::assess_line(
+            line.words
+                .iter()
+                .map(|word| (word.text.as_str(), word.confidence)),
+        )
+        .badness
+            > UNREADABLE_LINE_BADNESS;
+        bad += usize::from(unreadable);
+        if bad >= needed {
+            return true;
+        }
+        if bad + (candidates.len() - index - 1) < needed {
+            return false;
+        }
+    }
+    false
+}
+
 /// Word confidence (0-100) below which a word counts as unsure (see
 /// [`Fingerprint::unsure`]).
 pub const UNSURE_WORD_CONFIDENCE: f32 = 60.0;
@@ -1072,6 +1160,41 @@ pub const MISREAD_LABEL_SIZE_RATIO: f32 = 0.6;
 /// these thresholds.
 #[must_use]
 pub fn text_overwhelms(a: &Fingerprint, b: &Fingerprint) -> bool {
+    text_alike(a, b) || lines_overwhelm(a, b)
+}
+
+/// Fewest lines of a same-line chain (see [`Overlap`]) that makes two shots
+/// the same page whatever labels they read (see [`lines_overwhelm`]).
+pub const MISREAD_CHAIN_LINES: usize = 10;
+
+/// Fewest matching words of such a chain (distinct pages of very repetitive
+/// prose reach 26).
+pub const MISREAD_CHAIN_WORDS: usize = 72;
+
+/// Whether two shots share a long chain of lines, whatever numbers they read.
+///
+/// At least [`MISREAD_CHAIN_LINES`] lines in order with
+/// [`MISREAD_CHAIN_WORDS`] matching words, more than half the lines of
+/// either shot: hand shots of one page (whose 5-shingle Jaccard stays low:
+/// each misses different words) are the same page even when one of them
+/// misread its number.
+#[must_use]
+pub fn lines_overwhelm(a: &Fingerprint, b: &Fingerprint) -> bool {
+    if a.is_short() || b.is_short() || intersection(&a.sample3, &b.sample3) == 0 {
+        return false;
+    }
+    let overlap = a.ordered_overlap(b);
+    // The chain must cover most of both shots: a shot holding two pages'
+    // text (a misdetected spread) shares all of each page's lines, but they
+    // are only half of its own.
+    let longer = line_count(a).max(line_count(b));
+    overlap.lines >= MISREAD_CHAIN_LINES
+        && overlap.line_words >= MISREAD_CHAIN_WORDS
+        && overlap.lines * 2 > longer
+}
+
+/// The J5 / similarity part of [`text_overwhelms`].
+fn text_alike(a: &Fingerprint, b: &Fingerprint) -> bool {
     let (small, large) = (
         a.shingles5.len().min(b.shingles5.len()),
         a.shingles5.len().max(b.shingles5.len()),
@@ -1110,8 +1233,11 @@ enum Waiver {
     /// OCR digit confusions, for a pair of confidently labeled shots with
     /// whole-page text overlap.
     Confusion,
-    /// Any: the pair's text [overwhelms](text_overwhelms) the labels.
+    /// Any, when one set's labels outvote the other's: the pair's text is
+    /// alike enough ([`text_overwhelms`]).
     Any,
+    /// Any: the pair shares a long chain of lines ([`lines_overwhelm`]).
+    Chain,
 }
 
 fn is_confusion(x: PageLabel, y: PageLabel) -> bool {
@@ -1297,7 +1423,8 @@ impl UnionFind {
             }
             if let (Some(x), Some(y)) = (self.dominant(ra), self.dominant(rb))
                 && x != y
-                && !((waiver == Waiver::Any && self.outvoted(ra, rb))
+                && !(waiver == Waiver::Chain
+                    || (waiver == Waiver::Any && self.outvoted(ra, rb))
                     || (waiver != Waiver::None && is_confusion(x, y)))
             {
                 return false;
@@ -1493,7 +1620,8 @@ pub fn cluster(
             // Only a pair whose own labels were vetted by `labels_conflict`
             // may join confusable labels; only one whose text overwhelms
             // labels may join any.
-            let waiver = if text_overwhelms(&fingerprints[a], &fingerprints[b]) {
+            let (fa, fb) = (&fingerprints[a], &fingerprints[b]);
+            let waiver = if text_alike(fa, fb) {
                 Waiver::Any
             } else if matches!(ev, Evidence::Text(_) | Evidence::Containment(_))
                 && fingerprints[a].confident_label().is_some()
@@ -1512,7 +1640,17 @@ pub fn cluster(
     // done (more shots of the page may have joined by then).
     let mut refused = Vec::new();
     for (_, a, b, waiver) in merges {
-        if !sets.union(a, b, false, waiver) && waiver == Waiver::Any {
+        if sets.union(a, b, false, waiver) {
+            continue;
+        }
+        // Refused (labels, mostly): a long chain of shared lines waives
+        // any labels (computed only now: refusals are rare).
+        if lines_overwhelm(&fingerprints[a], &fingerprints[b])
+            && sets.union(a, b, false, Waiver::Chain)
+        {
+            continue;
+        }
+        if waiver != Waiver::None {
             refused.push((a, b));
         }
     }

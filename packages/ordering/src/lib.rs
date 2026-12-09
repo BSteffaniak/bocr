@@ -62,13 +62,14 @@ pub use fusion::{
 };
 pub use identity::{
     CONTAINMENT_MIN_J5, CONTAINMENT_STRONG_C5, Evidence, Fingerprint, J3_ROUTE_MIN_J5,
-    LABEL_VETO_CONFIDENCE, LABEL_VETO_OVERRIDE_J5, MIN_SHINGLES, MISREAD_LABEL_SIMILARITY,
-    MISREAD_LABEL_SIZE_RATIO, MISREAD_MAJORITY, NOISY_LINE_CONFIDENCE, OVERSIZED_FACTOR,
-    OVERSIZED_SAME_TEXT, Overlap, RUN_DIVERGE_LINES, RUN_EDGE_LINES, RUN_LINE_WORDS_PER_LINE,
-    RUN_MAX_GAP, RUN_MAX_LINE_SKIP, RUN_MIN_EDGE_WORDS, RUN_MIN_LINE_WORDS, RUN_MIN_LINES,
-    RUN_MIN_SHORT_LINE_WORDS, RUN_MIN_WORDS, SAME_LABEL_SIMILARITY, SAME_PAGE_CONTAINMENT,
-    SAME_PAGE_SIMILARITY, UNSURE_WORD_CONFIDENCE, evidence, fingerprint_score, labels_conflict,
-    text_overwhelms,
+    LABEL_VETO_CONFIDENCE, LABEL_VETO_OVERRIDE_J5, MIN_SHINGLES, MISREAD_CHAIN_LINES,
+    MISREAD_CHAIN_WORDS, MISREAD_LABEL_SIMILARITY, MISREAD_LABEL_SIZE_RATIO, MISREAD_MAJORITY,
+    NOISY_LINE_CONFIDENCE, OVERSIZED_FACTOR, OVERSIZED_SAME_TEXT, Overlap, RUN_DIVERGE_LINES,
+    RUN_EDGE_LINES, RUN_LINE_WORDS_PER_LINE, RUN_MAX_GAP, RUN_MAX_LINE_SKIP, RUN_MIN_EDGE_WORDS,
+    RUN_MIN_LINE_WORDS, RUN_MIN_LINES, RUN_MIN_SHORT_LINE_WORDS, RUN_MIN_WORDS,
+    SAME_LABEL_SIMILARITY, SAME_PAGE_CONTAINMENT, SAME_PAGE_SIMILARITY,
+    UNREADABLE_LABEL_CONFIDENCE, UNREADABLE_MIN_LINES, UNREADABLE_SHARE, UNSURE_WORD_CONFIDENCE,
+    evidence, fingerprint_score, is_unreadable, labels_conflict, lines_overwhelm, text_overwhelms,
 };
 pub use labels::{ANCHOR_CONFIDENCE, confusions};
 
@@ -117,6 +118,22 @@ struct Plan {
 }
 
 impl Plan {
+    /// Observations the overrides name (never set aside as unreadable).
+    fn named(&self) -> BTreeSet<ObservationId> {
+        self.merges
+            .iter()
+            .flat_map(|(_, a, b)| [*a, *b])
+            .chain(self.set_label.iter().map(|(_, target, _)| *target))
+            .chain(self.prefer.iter().map(|(_, target)| *target))
+            .chain(
+                self.pins
+                    .iter()
+                    .flat_map(|(_, target, anchor)| [Some(*target), *anchor])
+                    .flatten(),
+            )
+            .collect()
+    }
+
     fn new(overrides: &[OrderOverride], known: &BTreeSet<ObservationId>) -> Self {
         let mut sorted: Vec<&OrderOverride> = overrides.iter().collect();
         sorted.sort_by_key(|o| o.id);
@@ -275,8 +292,19 @@ pub fn solve(observations: &[Observation], overrides: &[OrderOverride]) -> Order
     // Build pages for the clusters that are not excluded.
     let mut page_of_cluster = vec![None; clusters.len()];
     let mut pages = Vec::new();
+    let named = plan.named();
+    let mut unplaced = Vec::new();
     for (c, members) in clusters.iter().enumerate() {
         if excluded.contains_key(&c) {
+            continue;
+        }
+        // Mostly unreadable shots that joined no readable one make no page.
+        if members.iter().all(|m| fingerprints[*m].unreadable)
+            && members
+                .iter()
+                .all(|m| !named.contains(&observations[*m].id))
+        {
+            unplaced.extend(members.iter().map(|m| observations[*m].id));
             continue;
         }
         page_of_cluster[c] = Some(pages.len());
@@ -322,13 +350,19 @@ pub fn solve(observations: &[Observation], overrides: &[OrderOverride]) -> Order
         pages.len(),
         resolved.iter().filter(|r| r.is_anchor()).count()
     );
-    build_book(
+    let mut book = build_book(
         &mut pages,
         &resolved,
         &placed,
         &plan.acknowledged,
         conflicts,
-    )
+    );
+    unplaced.sort_unstable();
+    if !unplaced.is_empty() {
+        log::debug!("ordering.unplaced count={}", unplaced.len());
+    }
+    book.unplaced = unplaced;
+    book
 }
 
 /// The page of cluster `members` (indices into `observations`): its text
@@ -341,6 +375,19 @@ fn build_page(
     preferred: Option<ObservationId>,
     user_label: Option<PageLabel>,
 ) -> Page {
+    // Mostly unreadable members (heavy smear, blur) give no text and no
+    // page number vote when the page has readable ones.
+    let readable: Vec<usize> = members
+        .iter()
+        .copied()
+        .filter(|m| !fingerprints[*m].unreadable)
+        .collect();
+    let all_shots: Vec<&Observation> = members.iter().map(|m| observations[*m]).collect();
+    let members: &[usize] = if readable.is_empty() {
+        members
+    } else {
+        &readable
+    };
     let shots: Vec<&Observation> = members.iter().map(|m| observations[*m]).collect();
     let newest = shots.iter().map(|o| o.pipeline_version).max().unwrap_or(0);
     let text_members: Vec<usize> = members
@@ -369,7 +416,8 @@ fn build_page(
         .collect();
     let lines = fusion::fuse_hashed(&text_shots, base, &hashes);
     let (top_seen, bottom_seen) = coverage::ends_seen(&lines, &text_shots);
-    let mut page = Page::new(&shots, best, lines, user_label);
+    let mut page = Page::new(&all_shots, best, lines, user_label);
+    page.votes = page::number_votes(&shots);
     page.top_seen = top_seen;
     page.bottom_seen = bottom_seen;
     page
@@ -530,6 +578,7 @@ fn build_book(
     OrderedBook {
         slots,
         issues: issues.into_iter().map(|(.., issue)| issue).collect(),
+        unplaced: Vec::new(),
     }
 }
 

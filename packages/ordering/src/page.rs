@@ -42,6 +42,20 @@ pub struct Page {
     pub bottom_seen: bool,
 }
 
+/// Noisy-OR combined confidence per printed label read by `members`.
+#[must_use]
+pub fn number_votes(members: &[&Observation]) -> BTreeMap<PageLabel, f32> {
+    let mut misses: BTreeMap<PageLabel, f32> = BTreeMap::new();
+    for number in members.iter().filter_map(|obs| obs.printed_number.as_ref()) {
+        let miss = misses.entry(number.label).or_insert(1.0);
+        *miss *= 1.0 - number.confidence.clamp(0.0, 0.99);
+    }
+    misses
+        .into_iter()
+        .map(|(label, miss)| (label, 1.0 - miss))
+        .collect()
+}
+
 impl Page {
     /// Builds the page from its member observations.
     #[must_use]
@@ -56,11 +70,6 @@ impl Page {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let mut misses: BTreeMap<PageLabel, f32> = BTreeMap::new();
-        for number in members.iter().filter_map(|obs| obs.printed_number.as_ref()) {
-            let miss = misses.entry(number.label).or_insert(1.0);
-            *miss *= 1.0 - number.confidence.clamp(0.0, 0.99);
-        }
         Self {
             key: members.iter().map(|obs| obs.id).min().unwrap_or_default(),
             members: members.iter().map(|obs| obs.id).collect(),
@@ -73,10 +82,7 @@ impl Page {
                 .unwrap_or(QualityGrade::Poor),
             boundary: Boundary::new(&text),
             min_seq: members.iter().map(|obs| obs.seq).min().unwrap_or_default(),
-            votes: misses
-                .into_iter()
-                .map(|(label, miss)| (label, 1.0 - miss))
-                .collect(),
+            votes: number_votes(members),
             left_shots: count_side(members, SpreadSide::Left),
             right_shots: count_side(members, SpreadSide::Right),
             user_label,

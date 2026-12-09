@@ -408,6 +408,11 @@ pub struct OrderedBook {
     pub slots: Vec<Slot>,
     /// Problems for the fix list, most important first.
     pub issues: Vec<Issue>,
+    /// Mostly unreadable shots (heavy smear, blur, curl) that joined no page: set aside,
+    /// not in `slots` and not used for labels, order or gaps. Ascending. Show them in
+    /// review ("N unreadable shots"); a user override naming one places it as usual.
+    #[serde(default)]
+    pub unplaced: Vec<ObservationId>,
 }
 
 impl OrderedBook {

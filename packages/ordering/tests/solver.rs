@@ -1090,3 +1090,110 @@ fn short_page_with_both_ends_seen_is_complete() {
         complete[&page.key]
     );
 }
+
+/// A mostly unreadable shot: `lines` lines of junk read at low confidence,
+/// with a misread page number.
+fn smeared(id: i64, lines: usize, number: Option<u32>) -> Observation {
+    let text: Vec<String> = (0..lines)
+        .map(|i| format!("tl1e rn{id}orn{i}ng carne{id} s1owly{i} ovcr tbe{id} watcr aud"))
+        .collect();
+    let mut shot = manual(id, SpreadSide::Single, id, None, &text.join("\n"));
+    for line in &mut shot.body {
+        line.confidence = 45.0;
+    }
+    shot.printed_number = number.map(|value| number_read(value, 0.8));
+    shot
+}
+
+fn number_read(value: u32, confidence: f32) -> PrintedPageNumber {
+    PrintedPageNumber {
+        label: PageLabel::arabic(value),
+        raw: value.to_string(),
+        confidence,
+        position: MarginPosition::Footer,
+        horizontal: HorizontalPosition::Center,
+    }
+}
+
+/// A mostly unreadable shot that joins no page makes no page: it is set
+/// aside (not a slot, its misread number no label, no gap), unless the user
+/// names it in an override. Short clean pages, blank captures and short
+/// junk (an illustration) are never set aside.
+#[test]
+fn unreadable_shots_make_no_page() {
+    let a = manual(1, SpreadSide::Single, 1, Some(12), PAGE_A);
+    let b = manual(2, SpreadSide::Single, 2, Some(13), PAGE_B);
+    let junk = smeared(3, 12, Some(40));
+    assert!(bocr_ordering::is_unreadable(&junk));
+    let book = solve(&[a.clone(), b.clone(), junk.clone()], &[]);
+    assert_eq!(book.unplaced, [3]);
+    assert_eq!(book.pages().count(), 2);
+    assert!(
+        book.slots
+            .iter()
+            .all(|slot| !matches!(slot, Slot::Missing { .. }))
+    );
+    // Named by the user: placed as usual.
+    let labeled = solve(
+        &[a.clone(), b.clone(), junk],
+        &[ov(
+            1,
+            OverrideKind::SetLabel {
+                target: 3,
+                label: PageLabel::arabic(14),
+            },
+        )],
+    );
+    assert!(labeled.unplaced.is_empty());
+    assert_eq!(labeled.pages().count(), 3);
+    // Not unreadable: a short clean page, a blank capture, a few junk lines
+    // (an illustration), junk with a page number read with certainty.
+    let short = manual(
+        4,
+        SpreadSide::Single,
+        4,
+        None,
+        "Chapter Two\nthe end of it all",
+    );
+    let mut blank = manual(5, SpreadSide::Single, 5, None, "");
+    blank.body.clear();
+    let picture = smeared(6, 4, None);
+    let mut numbered = smeared(7, 12, None);
+    numbered.printed_number = Some(number_read(15, 0.95));
+    for shot in [&short, &blank, &picture, &numbered] {
+        assert!(!bocr_ordering::is_unreadable(shot), "{}", shot.id);
+    }
+    let book = solve(&[a, b, short, blank, picture, numbered], &[]);
+    assert!(book.unplaced.is_empty());
+    assert_eq!(book.pages().count(), 6);
+}
+
+/// A mostly unreadable hand shot whose readable lines match a page's lines
+/// in order joins that page, whatever page number it misread, and gives it
+/// no text.
+#[test]
+fn unreadable_shot_with_matching_lines_joins_its_page() {
+    let text: Vec<String> = (0..24)
+        .map(|i| format!("the keeper walked along the harbor wall on line {i} of the long page"))
+        .collect();
+    let page = manual(1, SpreadSide::Single, 1, Some(8), &text.join("\n"));
+    let mut shot = manual(2, SpreadSide::Single, 2, None, &text.join("\n"));
+    // Half the lines smeared to junk, the rest read with misread tails.
+    for (index, line) in shot.body.iter_mut().enumerate() {
+        line.confidence = 50.0;
+        if index % 2 == 1 {
+            for word in &mut line.words {
+                word.text = "tl1e".to_owned();
+                word.confidence = 30.0;
+            }
+        }
+    }
+    shot.printed_number = Some(number_read(4, 0.8));
+    assert!(bocr_ordering::is_unreadable(&shot));
+    let book = solve(&[page, shot], &[]);
+    assert!(book.unplaced.is_empty());
+    let slot = book.page_of(1).unwrap();
+    assert_eq!(slot.members, [1, 2]);
+    assert_eq!(slot.label, Some(PageLabel::arabic(8)));
+    assert_eq!(slot.text(), text.join("\n"));
+}

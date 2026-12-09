@@ -130,7 +130,9 @@ pub fn derive(snapshot: BookSnapshot) -> Derived {
 #[must_use]
 pub fn coverage(ordered: &OrderedBook) -> Coverage {
     let mut coverage = Coverage {
-        issues: u32::try_from(ordered.issues.len()).unwrap_or(u32::MAX),
+        // Shots set aside as unreadable (no page could take them) count as
+        // something to fix: retake those pages or delete the shots.
+        issues: u32::try_from(ordered.issues.len() + ordered.unplaced.len()).unwrap_or(u32::MAX),
         ..Coverage::default()
     };
     for slot in &ordered.slots {
@@ -402,6 +404,7 @@ mod tests {
                 },
             ],
             issues: Vec::new(),
+            unplaced: Vec::new(),
         };
         let coverage = coverage(&ordered);
         assert_eq!(coverage.missing, 1);

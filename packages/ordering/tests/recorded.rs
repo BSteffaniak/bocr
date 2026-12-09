@@ -73,22 +73,71 @@ fn session(dir: &Path) -> Vec<Observation> {
 
 /// [`session`] from the readings in `dir`/`sessions`.
 fn session_in(dir: &Path, sessions: &str) -> Vec<Observation> {
-    let mut shots: Vec<Observation> = (1..=40)
-        .filter_map(|trigger| observation_in(dir, sessions, trigger))
-        .collect();
-    if sessions.starts_with("replayed/")
+    let quick = quick_labels(&dir.join(sessions).join("events.jsonl"));
+    let mut shots = Vec::new();
+    for trigger in 1..=40 {
+        let Some(mut shot) = observation_in(dir, sessions, trigger) else {
+            continue;
+        };
+        if shot.printed_number.is_none()
+            && let Some(value) = quick.get(&trigger)
+        {
+            shot.printed_number = Some(PrintedPageNumber {
+                label: PageLabel::arabic(*value),
+                raw: value.to_string(),
+                confidence: QUICK_CONFIDENCE,
+                position: MarginPosition::Footer,
+                horizontal: HorizontalPosition::Center,
+            });
+        }
+        shots.push(shot);
+    }
+    // Older replays kept no events: shot 11's known margin-pass misread.
+    if quick.is_empty()
+        && sessions.starts_with("replayed/")
         && let Some(shot) = shots.iter_mut().find(|o| o.id == 11)
         && shot.printed_number.is_none()
     {
         shot.printed_number = Some(PrintedPageNumber {
             label: PageLabel::arabic(4),
             raw: "4".to_owned(),
-            confidence: 0.8,
+            confidence: QUICK_CONFIDENCE,
             position: MarginPosition::Footer,
             horizontal: HorizontalPosition::Left,
         });
     }
     shots
+}
+
+/// Confidence given to a fast margin pass's page number (the events do not
+/// record it).
+const QUICK_CONFIDENCE: f32 = 0.8;
+
+/// Page numbers the fast margin pass read per trigger (`QuickRead` events),
+/// which the app uses when the full reading has none.
+fn quick_labels(events: &Path) -> std::collections::BTreeMap<u32, u32> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(events) else {
+        return out;
+    };
+    for line in text.lines() {
+        let Some(rest) = line.split("QuickRead { trigger_id: ").nth(1) else {
+            continue;
+        };
+        let trigger = rest
+            .split(',')
+            .next()
+            .and_then(|t| t.trim().parse::<u32>().ok());
+        let value = rest
+            .split("label: Some(\\\"")
+            .nth(1)
+            .and_then(|v| v.split('\\').next())
+            .and_then(|v| v.parse::<u32>().ok());
+        if let (Some(trigger), Some(value)) = (trigger, value) {
+            out.insert(trigger, value);
+        }
+    }
+    out
 }
 
 /// Word tokens for WER, normalized as `truth/README.txt` says: lowercase,
@@ -445,4 +494,78 @@ fn rescan_into_the_same_book() {
     let coverage = page_coverage(page_5, &shots, complete.get(&page_5.key));
     assert!(coverage.done, "{coverage:?}");
     assert!(complete.get(&page_5.key).is_none_or(|c| c.fraction >= 1.0));
+}
+
+/// The phone's current pipeline (straightened pages, `eng_fast`), replayed
+/// over sessions 1 and 3 (`replayed/fast-session-N`, with the fast margin
+/// pass's page numbers from the events). Heavily smeared hand and blur shots
+/// misread their number (shot 10: "3", shot 16: "4") yet share many lines
+/// with their page in order: they join it, and no shot makes a junk page.
+#[test]
+#[ignore = "needs local recorded fixtures"]
+fn current_pipeline_groups_every_shot() {
+    let Some(dir) = book_dir() else { return };
+    let expected: [(&str, &[&[i64]]); 2] = [
+        (
+            "replayed/fast-session-1",
+            &[
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                &[10, 11, 12, 13],
+                &[14, 15],
+                &[16, 17],
+                &[18, 19],
+            ],
+        ),
+        (
+            "replayed/fast-session-3",
+            &[
+                &[1, 2, 3, 4, 5, 6],
+                &[7, 8, 9, 10],
+                &[11, 12],
+                &[13, 14, 15, 16, 17, 18, 19, 20],
+                &[21, 22, 23, 24],
+            ],
+        ),
+    ];
+    for (sessions, pages) in expected {
+        if !dir.join(sessions).is_dir() {
+            continue;
+        }
+        let shots = session_in(&dir, sessions);
+        let unreadable: Vec<i64> = shots
+            .iter()
+            .filter(|o| bocr_ordering::is_unreadable(o))
+            .map(|o| o.id)
+            .collect();
+        let book = solve(&shots, &[]);
+        let complete = completeness(&book);
+        println!(
+            "{sessions}: unreadable {unreadable:?} unplaced {:?}",
+            book.unplaced
+        );
+        for page in book.pages() {
+            let coverage = page_coverage(page, &shots, complete.get(&page.key));
+            println!(
+                "  page {:?} members {:?} lines {} unclear {} done {}",
+                page.label.map(|l| l.value),
+                page.members,
+                page.lines.len(),
+                page.lines.iter().filter(|l| !l.is_clean()).count(),
+                coverage.done
+            );
+        }
+        for members in pages {
+            assert_eq!(
+                book.page_of(members[0]).map(|p| p.members.clone()),
+                Some(members.to_vec()),
+                "{sessions}"
+            );
+        }
+        assert!(book.unplaced.is_empty(), "{sessions}: {:?}", book.unplaced);
+        for (number, shot) in [(5, 1), (6, pages[1][1]), (7, pages[2][0])] {
+            if let (Some(truth), Some(page)) = (truth(&dir, number), book.page_of(shot)) {
+                println!("  page {number} WER {:.4}", wer(&truth, &page.text()));
+            }
+        }
+    }
 }
