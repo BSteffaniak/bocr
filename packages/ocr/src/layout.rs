@@ -388,9 +388,20 @@ pub fn read_margins(header: &[Vec<&OcrWord>], footer: &[Vec<&OcrWord>], width: u
 ///   alone on its row or at the row's outer end (first word on the left, last on the right).
 ///   Its confidence multiplies OCR confidence, parse plausibility and position (penalized
 ///   when the parity disagrees with the side: verso/left pages are even).
+/// * Body lines get [`OcrLine::layout_suspect`] from [`crate::layout_suspects`] before
+///   grading, so [`crate::assess_line`] sees holes and mixed rows.
 #[must_use]
-pub fn interpret(ocr: PageOcr, metrics: &FrameMetrics) -> PageReading {
+pub fn interpret(mut ocr: PageOcr, metrics: &FrameMetrics) -> PageReading {
     let split = split_margins(&ocr);
+    for (index, suspect) in split
+        .body
+        .iter()
+        .zip(crate::assess::layout_suspects(&ocr, &split.body))
+    {
+        if let Some(line) = ocr.lines.get_mut(*index as usize) {
+            line.layout_suspect = suspect;
+        }
+    }
     let header: Vec<Vec<&OcrWord>> = split
         .header
         .iter()

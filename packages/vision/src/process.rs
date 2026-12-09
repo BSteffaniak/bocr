@@ -25,7 +25,11 @@ use crate::metrics::region_metrics;
 pub struct ProcessConfig {
     /// Apply Leptonica's text-line page-curl model to the grayscale page (default true).
     pub dewarp: bool,
-    /// Sauvola-binarize the OCR input (default true).
+    /// Sauvola-binarize the OCR input (default false). Tesseract's LSTM recognizer reads the
+    /// background-normalized grayscale far better than a binarized page on phone photos:
+    /// binarization breaks thin or blurred strokes (evaluation in `bocr_ocr`'s
+    /// `tests/eval.rs`: word error rate 23% -> 2% on blurred, noisy handheld shots, 40% -> 1%
+    /// on defocused ones, unchanged on clean pages).
     pub binarize: bool,
     /// Detect and remove skew with Leptonica (default true).
     pub deskew: bool,
@@ -49,7 +53,7 @@ impl Default for ProcessConfig {
     fn default() -> Self {
         Self {
             dewarp: true,
-            binarize: true,
+            binarize: false,
             deskew: true,
             background_normalize: true,
             max_page_height: 3000,
@@ -68,8 +72,12 @@ impl Default for ProcessConfig {
 /// When `regions` is empty, pages are detected on the still itself. Each Leptonica step that
 /// fails is logged and skipped (the previous image is kept), so one bad step never loses the
 /// page. `gray` is the rectified, deskewed and dewarped page; `ocr_input` is derived from it
-/// photometrically only (background normalization, Sauvola binarization), so both always have
-/// identical dimensions and geometry and OCR boxes in `ocr_input` coordinates overlay `gray`.
+/// photometrically only (background normalization, optional Sauvola binarization), so both
+/// always have identical dimensions and geometry and OCR boxes in `ocr_input` coordinates overlay `gray`.
+///
+/// `estimated_ppi` assumes the region is a whole page [`ProcessConfig::page_height_inches`]
+/// tall, so it is wrong for partial shots; `bocr_ocr` measures the text size itself and
+/// uses it only as a fallback.
 ///
 /// # Errors
 ///

@@ -9,28 +9,40 @@
 //!   `workers` best-model engines for [`OcrPool::full_read`].
 //! * [`interpret`], [`parse_page_number`] and [`grade`] are pure functions over
 //!   [`PageOcr`](bocr_ocr_models::PageOcr), testable without Tesseract.
+//! * [`assess_line`] and [`check_text`] detect garbled lines (implausible words, holes,
+//!   mixed rows); [`TextCheck::is_clean`] says whether a page's text is good enough to stop
+//!   asking for it.
 
 use std::path::PathBuf;
 
+mod assess;
 #[cfg(test)]
 mod fixtures;
 mod layout;
 mod number;
 mod pool;
 mod quality;
+mod scale;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use assess::{
+    HOLE_GAPS, HOLE_HEIGHTS, JUMP_HEIGHTS, SAME_ROW_OVERLAP, TextCheck, assess_line, check_text,
+    layout_suspects,
+};
+pub use bocr_lexicon::LineAssessment;
 pub use layout::{
     ISOLATION_PITCHES, MARGIN_ZONE, MAX_MARGIN_WORDS, MIN_NUMBER_CONFIDENCE,
     NUMBER_ISOLATION_PITCHES, SHORT_ISOLATION_PITCHES, SHORT_ROW_WORDS, interpret,
 };
 pub use number::{MAX_ARABIC, MAX_ROMAN, parse_page_number};
-pub use pool::{JUNK_CONFIDENCE, OcrPool, QUICK_STRIP};
+pub use pool::{JUNK_CONFIDENCE, OcrPool, PageLayout, QUICK_STRIP, ReadOptions, TARGET_X_HEIGHT};
 pub use quality::{
     ACCEPTABLE_SCORE, BLURRY_SHARPNESS, GARBLED_RATIO, GLARE_FRACTION, GOOD_SCORE,
-    LITTLE_TEXT_WORDS, LOW_CONFIDENCE, MIN_CHECKED_LEN, UNUSABLE_CONFIDENCE, grade,
+    LITTLE_TEXT_WORDS, LOW_CONFIDENCE, MIN_CHECKED_LEN, SUSPECT_LINES_GARBLED, SUSPECT_LINES_POOR,
+    UNUSABLE_CONFIDENCE, grade,
 };
+pub use scale::{estimate_x_height, resize};
 
 /// Errors from OCR.
 #[derive(Debug, thiserror::Error)]

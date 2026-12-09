@@ -308,7 +308,11 @@ fn process_still_rectifies_detected_and_given_regions() {
             }),
         },
     )];
-    let pages = process_still(&still, &given, &ProcessConfig::default()).expect("process");
+    let binarized = ProcessConfig {
+        binarize: true,
+        ..ProcessConfig::default()
+    };
+    let pages = process_still(&still, &given, &binarized).expect("process");
     assert_eq!(pages.len(), 1);
     assert_upright_page(&pages[0]);
     let binary = pages[0]

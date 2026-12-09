@@ -17,11 +17,19 @@
 //!   unmatched start and end of the line come from whichever line has more
 //!   of them, so a left-cut and a right-cut reading of one line splice into
 //!   the full line and a half line never replaces a full one. Lines that do
-//!   not share enough words keep the more confident reading;
+//!   not share enough words keep the more plausible reading;
+//! * choices between readings prefer plausible text over raw recognizer
+//!   confidence (ROVER-style): of two differing readings of one word, the one
+//!   [`bocr_lexicon::assess_word`] finds clearly more plausible wins, then
+//!   the one more shots agree on (votes), then the more confident one; of
+//!   two whole lines, a non-suspect one wins over a suspect one, then the
+//!   higher [`bocr_lexicon::assess_line`] score;
 //! * lines of the other shot before the first aligned pair (prefix) or after
 //!   the last one (suffix) extend the page at that end; runs inside are
 //!   inserted where the fused text has no unaligned lines (e.g. occluded in
-//!   the base). Inserted lines need confidence ≥ [`INSERT_MIN_CONFIDENCE`],
+//!   the base). Inserted lines must not be mostly garbage
+//!   ([`INSERT_MAX_BADNESS`]) or layout-suspect, and need confidence ≥
+//!   [`INSERT_MIN_CONFIDENCE`],
 //!   or ≥ [`INSERT_FLOOR_CONFIDENCE`] when mostly dictionary words (noisy
 //!   but real text, not junk);
 //! * unaligned runs on both sides are treated as badly read versions of the
@@ -35,6 +43,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
+use bocr_lexicon::LineAssessment;
 use bocr_ocr_models::OcrWord;
 use bocr_ordering_models::{FusedLine, Observation, ObservationId};
 
@@ -51,6 +60,10 @@ pub const INSERT_MIN_CONFIDENCE: f32 = 60.0;
 /// words.
 pub const INSERT_FLOOR_CONFIDENCE: f32 = 25.0;
 
+/// Lines more than this bad ([`bocr_lexicon::LineAssessment::badness`]) are
+/// never inserted from another shot.
+pub const INSERT_MAX_BADNESS: f32 = 0.35;
+
 /// Minimum fuzzy word matches for merging two aligned lines word by word.
 pub const MERGE_MIN_WORDS: usize = 2;
 
@@ -65,6 +78,10 @@ const MAX_OFFSETS: usize = 6;
 /// the other line's.
 const EDGE_MIN_CONFIDENCE: f32 = 35.0;
 
+/// Two readings of one word whose plausibility differs by more than this are
+/// decided by plausibility alone.
+pub const PLAUSIBILITY_MARGIN: f32 = 0.25;
+
 /// One line of one shot or a merged line. Trigrams are computed only when two
 /// lines are not textually identical.
 struct Line<'a> {
@@ -73,12 +90,19 @@ struct Line<'a> {
     index: usize,
     confidence: f32,
     words: Cow<'a, [OcrWord]>,
+    /// Per word: how many shots read it this way, and the best competing
+    /// reading (ROVER-style voting across shots). Empty: one vote each, no
+    /// competing readings (a single shot's line).
+    tallies: Vec<Tally>,
+    /// Whether every reading the line came from had a layout problem.
+    layout_suspect: bool,
     /// Normalized hash of each word (0: no letters or digits), followed by
     /// the non-zero ones sorted (one allocation; see `hashes`/`sorted`).
     hash_buffer: Vec<u64>,
     /// Hash of the normalized words in order.
     key: u64,
     grams: OnceCell<Vec<u32>>,
+    assessment: OnceCell<LineAssessment>,
 }
 
 impl<'a> Line<'a> {
@@ -87,6 +111,8 @@ impl<'a> Line<'a> {
         index: usize,
         confidence: f32,
         words: Cow<'a, [OcrWord]>,
+        tallies: Vec<Tally>,
+        layout_suspect: bool,
     ) -> Self {
         let count = words.len();
         let mut hash_buffer: Vec<u64> = Vec::with_capacity(2 * count);
@@ -108,9 +134,12 @@ impl<'a> Line<'a> {
             index,
             confidence,
             words,
+            tallies,
+            layout_suspect,
             hash_buffer,
             key,
             grams: OnceCell::new(),
+            assessment: OnceCell::new(),
         }
     }
 
@@ -121,12 +150,42 @@ impl<'a> Line<'a> {
             index,
             line.confidence,
             Cow::Borrowed(&line.words),
+            Vec::new(),
+            line.layout_suspect,
         )
+    }
+
+    /// Text plausibility of the line; suspect also when its layout is.
+    fn assessment(&self) -> LineAssessment {
+        *self.assessment.get_or_init(|| {
+            let mut assessment = bocr_lexicon::assess_line(
+                self.words
+                    .iter()
+                    .map(|word| (word.text.as_str(), word.confidence)),
+            );
+            assessment.suspect |= self.layout_suspect;
+            assessment
+        })
     }
 
     /// Normalized hash of each word (0: no letters or digits).
     fn hashes(&self) -> &[u64] {
         &self.hash_buffer[..self.words.len()]
+    }
+
+    /// The tally of word `index`.
+    fn tally(&self, index: usize) -> &Tally {
+        static SINGLE: Tally = Tally::single();
+        self.tallies.get(index).unwrap_or(&SINGLE)
+    }
+
+    /// Appends the tallies of words `range` to `out`.
+    fn extend_tallies(&self, out: &mut Vec<Tally>, range: std::ops::Range<usize>) {
+        if self.tallies.is_empty() {
+            out.extend(range.map(|_| Tally::single()));
+        } else {
+            out.extend_from_slice(&self.tallies[range]);
+        }
     }
 
     /// Sorted non-zero word hashes.
@@ -163,9 +222,15 @@ impl<'a> Line<'a> {
         }
     }
 
-    /// Whether the line may be inserted from another shot: confident, or
-    /// fairly confident and mostly dictionary words.
+    /// Whether the line may be inserted from another shot: not mostly
+    /// garbage (badness at most [`INSERT_MAX_BADNESS`]) nor layout-suspect (a
+    /// mixed-up line would add text that is not on the page), and confident,
+    /// or fairly confident and mostly dictionary words. A real line with a
+    /// damaged word is inserted (and stays suspect): better than a gap.
     fn insertable(&self) -> bool {
+        if self.layout_suspect || self.assessment().badness > INSERT_MAX_BADNESS {
+            return false;
+        }
         if self.confidence >= INSERT_MIN_CONFIDENCE {
             return true;
         }
@@ -183,6 +248,23 @@ impl<'a> Line<'a> {
             .filter(|word| bocr_lexicon::is_word(word))
             .count();
         !alphabetic.is_empty() && known * 10 >= alphabetic.len() * 7
+    }
+}
+
+/// Votes for one fused word: shots that read it as chosen, and the best
+/// competing reading with its votes.
+#[derive(Clone, Debug, Default)]
+struct Tally {
+    votes: u16,
+    runner_up: Option<Box<(OcrWord, u16)>>,
+}
+
+impl Tally {
+    const fn single() -> Self {
+        Self {
+            votes: 1,
+            runner_up: None,
+        }
     }
 }
 
@@ -422,6 +504,110 @@ fn pick_edge(a: &[OcrWord], b: &[OcrWord], prefer_a: bool) -> bool {
     }
 }
 
+/// A line being spliced from two readings `x` and `y`.
+struct Builder {
+    words: Vec<OcrWord>,
+    tallies: Vec<Tally>,
+    /// Words taken from `x` and from `y`.
+    counts: (usize, usize),
+    prefer_x: bool,
+}
+
+impl Builder {
+    fn new(capacity: usize, prefer_x: bool) -> Self {
+        Self {
+            words: Vec::with_capacity(capacity),
+            tallies: Vec::with_capacity(capacity),
+            counts: (0, 0),
+            prefer_x,
+        }
+    }
+
+    const fn count(&mut self, is_x: bool, words: usize) {
+        if is_x {
+            self.counts.0 += words;
+        } else {
+            self.counts.1 += words;
+        }
+    }
+
+    /// Takes words `range` of `line` as they are.
+    fn take(&mut self, line: &Line<'_>, range: std::ops::Range<usize>, is_x: bool) {
+        self.words.extend_from_slice(&line.words[range.clone()]);
+        line.extend_tallies(&mut self.tallies, range.clone());
+        self.count(is_x, range.len());
+    }
+
+    /// Votes on aligned word `p` of `x` and `q` of `y`.
+    fn vote(&mut self, x: &Line<'_>, p: usize, y: &Line<'_>, q: usize) {
+        let (word, tally, is_x) = vote(x, p, y, q, self.prefer_x);
+        self.words.push(word);
+        self.tallies.push(tally);
+        self.count(is_x, 1);
+    }
+
+    /// Votes word by word over two equally long runs of unmatched words
+    /// (`length` words from each start), as aligned readings of the same
+    /// words.
+    fn vote_run(&mut self, (x, p): (&Line<'_>, usize), (y, q): (&Line<'_>, usize), length: usize) {
+        for offset in 0..length {
+            self.vote(x, p + offset, y, q + offset);
+        }
+    }
+
+    /// Fills the gap between two matched words: equally long gaps are voted
+    /// word by word; a word missing on one side was more likely dropped than
+    /// invented on the other; otherwise the clearly more plausible run wins.
+    fn gap(
+        &mut self,
+        (x, gap_x): (&Line<'_>, std::ops::Range<usize>),
+        (y, gap_y): (&Line<'_>, std::ops::Range<usize>),
+    ) {
+        if !gap_x.is_empty() && gap_x.len() == gap_y.len() {
+            self.vote_run((x, gap_x.start), (y, gap_y.start), gap_x.len());
+            return;
+        }
+        let use_x = if gap_x.is_empty() || gap_y.is_empty() {
+            !gap_x.is_empty()
+        } else {
+            let (score_x, score_y) = (
+                run_plausibility(&x.words[gap_x.clone()]),
+                run_plausibility(&y.words[gap_y.clone()]),
+            );
+            if (score_x - score_y).abs() > PLAUSIBILITY_MARGIN {
+                score_x > score_y
+            } else {
+                self.prefer_x
+            }
+        };
+        if use_x {
+            self.take(x, gap_x, true);
+        } else {
+            self.take(y, gap_y, false);
+        }
+    }
+
+    /// Fills an unmatched start or end: voted word by word when equally
+    /// long, else the side [`pick_edge`] chooses (the other line was cut).
+    fn edge(
+        &mut self,
+        (x, edge_x): (&Line<'_>, std::ops::Range<usize>),
+        (y, edge_y): (&Line<'_>, std::ops::Range<usize>),
+    ) {
+        if edge_x.len() == edge_y.len() {
+            self.vote_run((x, edge_x.start), (y, edge_y.start), edge_x.len());
+        } else if pick_edge(
+            &x.words[edge_x.clone()],
+            &y.words[edge_y.clone()],
+            self.prefer_x,
+        ) {
+            self.take(x, edge_x, true);
+        } else {
+            self.take(y, edge_y, false);
+        }
+    }
+}
+
 /// Word-level merge of two aligned readings of one line, or `None` when they
 /// share fewer than [`MERGE_MIN_WORDS`] words or the shared words are not
 /// one dense block.
@@ -432,54 +618,21 @@ fn splice<'a>(x: &Line<'a>, y: &Line<'a>) -> Option<Line<'a>> {
     if pairs.len() < MERGE_MIN_WORDS || pairs.len() * 5 < span * 3 {
         return None;
     }
-    let prefer_x = x.confidence >= y.confidence;
-    let mut words: Vec<OcrWord> = Vec::with_capacity(x.words.len().max(y.words.len()) + 2);
-    let (mut from_x, mut from_y) = (0_usize, 0_usize);
-    let mut take = |words: &mut Vec<OcrWord>, part: &[OcrWord], is_x: bool| {
-        words.extend_from_slice(part);
-        if is_x {
-            from_x += part.len();
-        } else {
-            from_y += part.len();
-        }
+    let prefer_x = if x.layout_suspect == y.layout_suspect {
+        x.confidence >= y.confidence
+    } else {
+        y.layout_suspect
     };
-    if pick_edge(&x.words[..p0], &y.words[..q0], prefer_x) {
-        take(&mut words, &x.words[..p0], true);
-    } else {
-        take(&mut words, &y.words[..q0], false);
-    }
+    let mut builder = Builder::new(x.words.len().max(y.words.len()) + 2, prefer_x);
+    builder.edge((x, 0..p0), (y, 0..q0));
     for (k, &(p, q)) in pairs.iter().enumerate() {
-        let x_word = match x.words[p].confidence.total_cmp(&y.words[q].confidence) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => prefer_x,
-        };
-        if x_word {
-            take(&mut words, &x.words[p..=p], true);
-        } else {
-            take(&mut words, &y.words[q..=q], false);
-        }
+        builder.vote(x, p, y, q);
         if let Some(&(next_p, next_q)) = pairs.get(k + 1) {
-            let (gap_x, gap_y) = (&x.words[p + 1..next_p], &y.words[q + 1..next_q]);
-            // A word missing on one side was more likely dropped than
-            // invented on the other.
-            let use_x = if gap_x.is_empty() || gap_y.is_empty() {
-                !gap_x.is_empty()
-            } else {
-                prefer_x
-            };
-            if use_x {
-                take(&mut words, gap_x, true);
-            } else {
-                take(&mut words, gap_y, false);
-            }
+            builder.gap((x, p + 1..next_p), (y, q + 1..next_q));
         }
     }
-    if pick_edge(&x.words[p1 + 1..], &y.words[q1 + 1..], prefer_x) {
-        take(&mut words, &x.words[p1 + 1..], true);
-    } else {
-        take(&mut words, &y.words[q1 + 1..], false);
-    }
+    builder.edge((x, p1 + 1..x.words.len()), (y, q1 + 1..y.words.len()));
+    let (from_x, from_y) = builder.counts;
     let (source, index) = if from_x >= from_y {
         (x.source, x.index)
     } else {
@@ -489,24 +642,194 @@ fn splice<'a>(x: &Line<'a>, y: &Line<'a>) -> Option<Line<'a>> {
         source,
         index,
         x.confidence.max(y.confidence),
-        Cow::Owned(words),
+        Cow::Owned(builder.words),
+        builder.tallies,
+        x.layout_suspect && y.layout_suspect,
     ))
 }
 
-/// The more confident of two readings (ties keep `current`).
-fn better<'a>(current: Line<'a>, candidate: Line<'a>) -> Line<'a> {
-    if candidate.confidence > current.confidence {
-        candidate
-    } else {
-        current
+/// Mean word plausibility of a run of words.
+fn run_plausibility(words: &[OcrWord]) -> f32 {
+    if words.is_empty() {
+        return 0.0;
+    }
+    words
+        .iter()
+        .map(|word| bocr_lexicon::assess_word(&word.text).score)
+        .sum::<f32>()
+        / ratio(words.len(), 1)
+}
+
+/// One distinct reading of a word during a vote.
+struct Candidate {
+    word: OcrWord,
+    votes: u16,
+    hash: u64,
+    plausibility: f32,
+    from_x: bool,
+}
+
+/// Whether reading `a` beats reading `b`: clearly more plausible (by more
+/// than [`PLAUSIBILITY_MARGIN`]), else more votes, else more confident; full
+/// ties keep `b` (the earlier candidate).
+fn beats(a: &Candidate, b: &Candidate) -> bool {
+    if (a.plausibility - b.plausibility).abs() > PLAUSIBILITY_MARGIN {
+        return a.plausibility > b.plausibility;
+    }
+    match a.votes.cmp(&b.votes) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => a.word.confidence > b.word.confidence,
     }
 }
 
+/// Votes on two aligned readings of one word (each with its runner-up):
+/// identical readings add up their votes, then the best reading wins (see
+/// [`beats`]; ties prefer `x` when `prefer_x`). Returns the winning word,
+/// its tally (with the best other reading as runner-up) and whether it is
+/// `x`'s main reading.
+fn vote(x: &Line<'_>, p: usize, y: &Line<'_>, q: usize, prefer_x: bool) -> (OcrWord, Tally, bool) {
+    // Fast path: the same reading on both sides and no competing readings.
+    let (tally_x, tally_y) = (x.tally(p), y.tally(q));
+    if x.hashes()[p] != 0
+        && x.hashes()[p] == y.hashes()[q]
+        && tally_x.runner_up.is_none()
+        && tally_y.runner_up.is_none()
+    {
+        let (word_x, word_y) = (&x.words[p], &y.words[q]);
+        let take_x = match word_x.confidence.total_cmp(&word_y.confidence) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => prefer_x,
+        };
+        let tally = Tally {
+            votes: tally_x.votes.saturating_add(tally_y.votes),
+            runner_up: None,
+        };
+        return if take_x {
+            (word_x.clone(), tally, true)
+        } else {
+            (word_y.clone(), tally, false)
+        };
+    }
+    let mut candidates: Vec<Candidate> = Vec::with_capacity(4);
+    let mut add = |word: &OcrWord, votes: u16, from_x: bool| {
+        let hash = crate::text::token_hash(&word.text).unwrap_or(0);
+        if let Some(existing) = candidates
+            .iter_mut()
+            .find(|candidate| hash != 0 && candidate.hash == hash)
+        {
+            existing.votes = existing.votes.saturating_add(votes);
+            if word.confidence > existing.word.confidence {
+                existing.word = word.clone();
+                existing.from_x = from_x;
+            }
+            return;
+        }
+        candidates.push(Candidate {
+            word: word.clone(),
+            votes,
+            hash,
+            plausibility: bocr_lexicon::assess_word(&word.text).score,
+            from_x,
+        });
+    };
+    let (first, second) = if prefer_x {
+        ((x, p, true), (y, q, false))
+    } else {
+        ((y, q, false), (x, p, true))
+    };
+    for (line, index, is_x) in [first, second] {
+        add(&line.words[index], line.tally(index).votes, is_x);
+    }
+    for (line, index, _) in [first, second] {
+        if let Some((word, votes)) = line.tally(index).runner_up.as_deref() {
+            add(word, *votes, false);
+        }
+    }
+    let mut best = 0;
+    for index in 1..candidates.len() {
+        if beats(&candidates[index], &candidates[best]) {
+            best = index;
+        }
+    }
+    let winner = candidates.swap_remove(best);
+    let mut runner_up: Option<Candidate> = None;
+    for candidate in candidates {
+        if runner_up
+            .as_ref()
+            .is_none_or(|current| beats(&candidate, current))
+        {
+            runner_up = Some(candidate);
+        }
+    }
+    let tally = Tally {
+        votes: winner.votes,
+        runner_up: runner_up.map(|candidate| Box::new((candidate.word, candidate.votes))),
+    };
+    (winner.word, tally, winner.from_x)
+}
+
+/// The better of two whole readings of one line: a non-suspect reading over
+/// a suspect one, then the more plausible, then the more confident (ties keep
+/// `current`). Identical readings add up their votes.
+fn better<'a>(current: Line<'a>, candidate: Line<'a>) -> Line<'a> {
+    let candidate_wins = if current.key == candidate.key {
+        // Same words: only the layout flag and confidence can differ.
+        match (current.layout_suspect, candidate.layout_suspect) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => candidate.confidence > current.confidence,
+        }
+    } else {
+        let (a, b) = (current.assessment(), candidate.assessment());
+        match (a.suspect, b.suspect) {
+            (true, false) => true,
+            (false, true) => false,
+            _ if (b.score - a.score).abs() > f32::EPSILON => b.score > a.score,
+            _ => candidate.confidence > current.confidence,
+        }
+    };
+    let (mut winner, loser) = if candidate_wins {
+        (candidate, current)
+    } else {
+        (current, candidate)
+    };
+    if winner.key == loser.key && winner.words.len() == loser.words.len() {
+        let mut tallies = Vec::with_capacity(winner.words.len());
+        winner.extend_tallies(&mut tallies, 0..winner.words.len());
+        for (index, tally) in tallies.iter_mut().enumerate() {
+            tally.votes = tally.votes.saturating_add(loser.tally(index).votes);
+        }
+        winner.tallies = tallies;
+    }
+    winner
+}
+
 /// Merges two readings of one line: word by word when they share words,
-/// else the more confident one.
+/// else the better one (see [`better`]). When exactly one reading has a
+/// layout problem (holes, mixed rows) and the other is about as long (a
+/// shorter one is a cut line and is spliced as usual), the other is kept
+/// whole unless the splice is at least two words longer (complementary
+/// left/right crops): words spliced from a mixed-up line (page curl joins
+/// halves of two lines, all real words) would only spoil it.
 fn merge_pair<'a>(current: Line<'a>, candidate: Line<'a>) -> Line<'a> {
     if current.key == candidate.key {
         return better(current, candidate);
+    }
+    if current.layout_suspect != candidate.layout_suspect {
+        let (clean, broken) = if current.layout_suspect {
+            (&candidate, &current)
+        } else {
+            (&current, &candidate)
+        };
+        if clean.words.len() + 1 >= broken.words.len() {
+            let clean_words = clean.words.len();
+            return match splice(&current, &candidate) {
+                Some(spliced) if spliced.words.len() >= clean_words + 2 => spliced,
+                _ => better(current, candidate),
+            };
+        }
     }
     splice(&current, &candidate).unwrap_or_else(|| better(current, candidate))
 }
@@ -660,11 +983,16 @@ pub fn fuse(members: &[&Observation], base: ObservationId) -> Vec<FusedLine> {
     }
     fused
         .into_iter()
-        .map(|line| FusedLine {
-            text: line.text(),
-            confidence: line.confidence,
-            source: line.source,
-            source_line: u32::try_from(line.index).unwrap_or(u32::MAX),
+        .map(|line| {
+            let assessment = line.assessment();
+            FusedLine {
+                text: line.text(),
+                confidence: line.confidence,
+                source: line.source,
+                source_line: u32::try_from(line.index).unwrap_or(u32::MAX),
+                plausibility: assessment.score,
+                suspect: assessment.suspect,
+            }
         })
         .collect()
 }
@@ -690,6 +1018,7 @@ mod tests {
             bbox: BBox::default(),
             paragraph: 0,
             block: 0,
+            layout_suspect: false,
         }
     }
 
@@ -778,14 +1107,22 @@ mod tests {
         assert_eq!(fuse(&[&a, &b], 1).len(), 1);
     }
 
-    /// Line `i` of a synthetic 40-line page (distinct words per line).
+    /// Line `i` of a synthetic 40-line page: every token is a distinct
+    /// compound of two dictionary words (plausible text, unique per position).
     fn page_line(i: usize) -> String {
-        const WORDS: [&str; 12] = [
+        const WORDS: [&str; 41] = [
             "harbor", "keeper", "lantern", "window", "stone", "letter", "morning", "river",
-            "garden", "captain", "bridge", "evening",
+            "garden", "captain", "bridge", "evening", "anchor", "basket", "candle", "dinner",
+            "engine", "forest", "gravel", "hammer", "island", "jacket", "kettle", "ladder",
+            "marble", "needle", "orchard", "pepper", "quarry", "ribbon", "saddle", "timber",
+            "valley", "wagon", "yellow", "zipper", "beacon", "cellar", "meadow", "pillow",
+            "tunnel",
         ];
         (0..10)
-            .map(|k| format!("{}{}", WORDS[(i * 7 + k * 5) % WORDS.len()], i * 10 + k))
+            .map(|k| {
+                let n = i * 10 + k;
+                format!("{}-{}", WORDS[n % 41], WORDS[(n / 41 + n * 7) % 41])
+            })
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -876,5 +1213,88 @@ mod tests {
         let bottom = obs(2, 0.8, &lines(18..30));
         let middle = obs(3, 0.4, &lines(10..20));
         assert_eq!(texts(&fuse(&[&top, &bottom, &middle], 1)), truth);
+    }
+
+    #[test]
+    fn plausible_words_beat_confident_garble() {
+        let a = obs(
+            1,
+            0.9,
+            &[("the keeper walked tbe long way home to tlie harbor", 90.0)],
+        );
+        let b = obs(
+            2,
+            0.5,
+            &[("the keeper walked the long way home to the harbor", 60.0)],
+        );
+        let fused = fuse(&[&a, &b], 1);
+        assert_eq!(
+            texts(&fused),
+            ["the keeper walked the long way home to the harbor"]
+        );
+        assert!(!fused[0].suspect, "{fused:?}");
+    }
+
+    #[test]
+    fn agreeing_shots_outvote_a_confident_one() {
+        let base = obs(
+            1,
+            0.9,
+            &[("the old card rolled slowly down the hill", 95.0)],
+        );
+        let second = obs(
+            2,
+            0.6,
+            &[("the old cart rolled slowly down the hill", 70.0)],
+        );
+        let third = obs(
+            3,
+            0.5,
+            &[("the old cart rolled slowly down the hill", 70.0)],
+        );
+        // Alone, the more confident reading wins; two shots agreeing beat it.
+        assert_eq!(
+            texts(&fuse(&[&base, &second], 1)),
+            ["the old card rolled slowly down the hill"]
+        );
+        assert_eq!(
+            texts(&fuse(&[&base, &second, &third], 1)),
+            ["the old cart rolled slowly down the hill"]
+        );
+    }
+
+    #[test]
+    fn suspect_lines_are_reported_and_repaired() {
+        let garbled = "tl1e rnorning carne s1owly ovcr tbe watcr aud";
+        let clean = "the morning came slowly over the water and";
+        let a = obs(
+            1,
+            0.9,
+            &[(garbled, 70.0), ("nobody spoke of the storm", 90.0)],
+        );
+        let fused = fuse(&[&a], 1);
+        assert!(fused[0].suspect && !fused[1].suspect, "{fused:?}");
+        assert!(fused[0].plausibility < fused[1].plausibility);
+        let b = obs(
+            2,
+            0.5,
+            &[(clean, 65.0), ("nobody spoke of the storm", 85.0)],
+        );
+        let fused = fuse(&[&a, &b], 1);
+        assert_eq!(texts(&fused), [clean, "nobody spoke of the storm"]);
+        assert!(fused.iter().all(|line| !line.suspect), "{fused:?}");
+    }
+
+    #[test]
+    fn layout_suspect_needs_every_shot() {
+        let text = "the boats lay quiet against the stone wall";
+        let mut a = obs(1, 0.9, &[(text, 90.0)]);
+        a.body[0].layout_suspect = true;
+        assert!(fuse(&[&a], 1)[0].suspect);
+        let b = obs(2, 0.5, &[(text, 85.0)]);
+        assert!(!fuse(&[&a, &b], 1)[0].suspect);
+        let mut c = b;
+        c.body[0].layout_suspect = true;
+        assert!(fuse(&[&a, &c], 1)[0].suspect);
     }
 }

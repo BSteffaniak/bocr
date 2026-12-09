@@ -159,6 +159,26 @@ pub fn completeness(book: &OrderedBook) -> BTreeMap<PageKey, Completeness> {
     out
 }
 
+/// Whether a page's fused text (all its shots so far) is good enough to stop
+/// asking for the page.
+///
+/// It is when it has lines and at most
+/// [`bocr_lexicon::MAX_SUSPECT_LINES_DONE`] of them (and at most
+/// [`bocr_lexicon::DONE_SUSPECT_FRACTION`]) are still
+/// [`suspect`](bocr_ordering_models::FusedLine::suspect) after fusion.
+///
+/// This judges the text only. A page is done when this holds and its
+/// [`completeness`] (when known) is at least [`COMPLETE_ENOUGH`]; otherwise
+/// the scan screen should ask to show the page again (another shot lets
+/// fusion replace the suspect lines).
+#[must_use]
+pub fn page_text_clean(page: &PageSlot) -> bool {
+    bocr_lexicon::text_is_clean(
+        u32::try_from(page.lines.len()).unwrap_or(u32::MAX),
+        page.suspect_lines,
+    )
+}
+
 /// Clamps to 0-1, reporting values ≥ [`COMPLETE_ENOUGH`] as 1.
 fn snap(value: f32) -> f32 {
     if value >= COMPLETE_ENOUGH {

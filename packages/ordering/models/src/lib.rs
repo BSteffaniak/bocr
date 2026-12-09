@@ -155,6 +155,12 @@ pub struct FusedLine {
     pub source: ObservationId,
     /// Index of the line within that observation's `body`.
     pub source_line: u32,
+    /// Plausibility 0-1 of the fused reading (`bocr_lexicon::assess_line` over its words).
+    pub plausibility: f32,
+    /// Whether the fused line is probably still misread: implausible words, low confidence,
+    /// or (when every shot that contributed it had one) a layout problem such as a hole or
+    /// mixed rows.
+    pub suspect: bool,
 }
 
 /// A physical page derived from one or more observations.
@@ -178,6 +184,8 @@ pub struct PageSlot {
     pub grade: QualityGrade,
     /// Line-level fusion of all member shots, in reading order.
     pub lines: Vec<FusedLine>,
+    /// Number of `lines` that are [`FusedLine::suspect`] after fusing all shots.
+    pub suspect_lines: u32,
 }
 
 impl PageSlot {

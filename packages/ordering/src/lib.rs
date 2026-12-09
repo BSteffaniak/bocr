@@ -48,10 +48,12 @@ use bocr_ordering_models::{
 
 pub use completeness::{
     COMPLETE_ENOUGH, COMPLETENESS_MIN_PAGES, Completeness, OPENER_SHARE, completeness,
+    page_text_clean,
 };
 pub use continuity::Boundary;
 pub use fusion::{
-    INSERT_FLOOR_CONFIDENCE, INSERT_MIN_CONFIDENCE, LINE_MATCH, MERGE_MIN_WORDS, fuse,
+    INSERT_FLOOR_CONFIDENCE, INSERT_MAX_BADNESS, INSERT_MIN_CONFIDENCE, LINE_MATCH,
+    MERGE_MIN_WORDS, PLAUSIBILITY_MARGIN, fuse,
 };
 pub use identity::{
     CONTAINMENT_MIN_J5, CONTAINMENT_STRONG_C5, Evidence, Fingerprint, J3_ROUTE_MIN_J5,
@@ -412,6 +414,8 @@ fn build_book(
             confidence: p.confidence,
             grade: page.grade,
             lines: page.lines.clone(),
+            suspect_lines: u32::try_from(page.lines.iter().filter(|line| line.suspect).count())
+                .unwrap_or(u32::MAX),
         }));
         issues.extend(page_issues(page, p, position));
         let Some(label) = p.label else { continue };

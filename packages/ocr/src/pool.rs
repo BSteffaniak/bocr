@@ -202,6 +202,7 @@ fn convert_lines(page: DetailedPage) -> Vec<OcrLine> {
                 bbox: bbox(line.bbox),
                 paragraph: u32::try_from(line.paragraph).unwrap_or(u32::MAX),
                 block: u32::try_from(line.block).unwrap_or(u32::MAX),
+                layout_suspect: false,
             })
         })
         .collect()
@@ -405,8 +406,12 @@ impl OcrPool {
         Ok(lines)
     }
 
-    /// Full-page OCR with the best engine (automatic page segmentation), then
+    /// Full-page OCR with the best engine and default [`ReadOptions`], then
     /// [`crate::interpret`]. Blocks while all `workers` engines are busy.
+    ///
+    /// `ppi` is only a fallback: the page is measured and rescaled to a canonical text size
+    /// first (see [`ReadOptions::target_x_height`]), so a wrong resolution estimate (partial
+    /// shots, unusual page sizes) does not hurt recognition.
     ///
     /// # Errors
     ///
@@ -418,35 +423,80 @@ impl OcrPool {
         ppi: u32,
         metrics: &FrameMetrics,
     ) -> Result<PageReading, OcrError> {
-        let ocr = self.full_ocr(page, ppi)?;
+        self.full_read_with(page, ppi, metrics, &ReadOptions::default())
+    }
+
+    /// [`Self::full_read`] with explicit options.
+    ///
+    /// # Errors
+    ///
+    /// * [`OcrError::InvalidImage`] if the image is empty or inconsistent
+    /// * [`OcrError::Tesseract`] if engine creation or recognition fails
+    pub fn full_read_with(
+        &self,
+        page: &GrayImage,
+        ppi: u32,
+        metrics: &FrameMetrics,
+        options: &ReadOptions,
+    ) -> Result<PageReading, OcrError> {
+        let ocr = self.full_ocr_with(page, ppi, options)?;
         Ok(interpret(ocr, metrics))
     }
 
-    /// Full-page OCR without interpretation.
+    /// Full-page OCR with default [`ReadOptions`], without interpretation.
     ///
     /// # Errors
     ///
     /// * [`OcrError::InvalidImage`] if the image is empty or inconsistent
     /// * [`OcrError::Tesseract`] if engine creation or recognition fails
     pub fn full_ocr(&self, page: &GrayImage, ppi: u32) -> Result<PageOcr, OcrError> {
+        self.full_ocr_with(page, ppi, &ReadOptions::default())
+    }
+
+    /// Full-page OCR without interpretation. Boxes are in `page` pixels whatever the
+    /// internal rescaling.
+    ///
+    /// # Errors
+    ///
+    /// * [`OcrError::InvalidImage`] if the image is empty or inconsistent
+    /// * [`OcrError::Tesseract`] if engine creation or recognition fails
+    pub fn full_ocr_with(
+        &self,
+        page: &GrayImage,
+        ppi: u32,
+        options: &ReadOptions,
+    ) -> Result<PageOcr, OcrError> {
         let started = Instant::now();
-        let image = image_view(page)?;
+        image_view(page)?;
+        let prepared = prepare(page, ppi, options);
+        let image = image_view(prepared.image.as_ref())?;
         let engine = self.full.checkout()?;
         let waited = started.elapsed();
         let detailed = engine.recognize_detailed(
             image,
             &DetailedOptions {
-                page_seg_mode: Some(PageSegMode::Auto),
-                source_ppi: self::ppi(ppi),
+                page_seg_mode: Some(options.layout.mode()),
+                source_ppi: self::ppi(prepared.ppi),
                 rectangle: None,
                 variables: Vec::new(),
             },
         )?;
         drop(engine);
-        let lines = convert_lines(detailed);
+        let mut lines = convert_lines(detailed);
+        if (prepared.scale - 1.0).abs() > f32::EPSILON {
+            for line in &mut lines {
+                line.bbox = unscale(line.bbox, prepared.scale);
+                for word in &mut line.words {
+                    word.bbox = unscale(word.bbox, prepared.scale);
+                }
+            }
+        }
         log::debug!(
-            "ocr.full_read lines={} wait_ms={} ms={}",
+            "ocr.full_read lines={} x_height={:?} scale={:.2} ppi={} wait_ms={} ms={}",
             lines.len(),
+            prepared.x_height,
+            prepared.scale,
+            prepared.ppi,
             waited.as_millis(),
             started.elapsed().as_millis()
         );
@@ -456,6 +506,138 @@ impl OcrPool {
             mean_confidence: mean_word_confidence(&lines),
             lines,
         })
+    }
+}
+
+/// How [`OcrPool::full_read_with`] prepares a page for Tesseract.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadOptions {
+    /// Rescale the page so its measured body x-height is about this many pixels, and derive
+    /// the resolution passed to Tesseract from it (`None`: read the image as given, at the
+    /// caller's ppi). Default [`TARGET_X_HEIGHT`].
+    pub target_x_height: Option<f32>,
+    /// Largest rescale factor applied for [`Self::target_x_height`] (default 1: pages are
+    /// only shrunk, never enlarged; enlarging small text did not improve recognition in the
+    /// evaluation and costs time).
+    pub max_scale: f32,
+    /// How Tesseract segments the page (default [`PageLayout::SingleColumn`]).
+    pub layout: PageLayout,
+}
+
+/// Page segmentation for the full read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PageLayout {
+    /// Tesseract's automatic layout analysis (may find columns).
+    Auto,
+    /// One column of text of varying sizes: a book page (a spread is split into pages
+    /// before OCR). Curled lines cannot be mistaken for columns.
+    #[default]
+    SingleColumn,
+    /// One uniform block of text.
+    SingleBlock,
+}
+
+impl PageLayout {
+    const fn mode(self) -> PageSegMode {
+        match self {
+            Self::Auto => PageSegMode::Auto,
+            Self::SingleColumn => PageSegMode::SingleColumn,
+            Self::SingleBlock => PageSegMode::SingleBlock,
+        }
+    }
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        Self {
+            target_x_height: Some(TARGET_X_HEIGHT),
+            max_scale: 1.0,
+            layout: PageLayout::SingleColumn,
+        }
+    }
+}
+
+impl ReadOptions {
+    /// Reads the image as given at the caller's ppi (the behaviour before text-size
+    /// normalization; for comparisons).
+    #[must_use]
+    pub const fn legacy() -> Self {
+        Self {
+            target_x_height: None,
+            max_scale: 1.0,
+            layout: PageLayout::Auto,
+        }
+    }
+}
+
+/// Body x-height (pixels) pages are rescaled to before OCR by default.
+pub const TARGET_X_HEIGHT: f32 = 24.0;
+/// Rescaling is skipped when the scale factor is within this ratio of 1.
+const SCALE_TOLERANCE: f32 = 0.12;
+/// Scale factors are clamped to this range.
+const MIN_SCALE: f32 = 0.4;
+const MAX_SCALE: f32 = 3.0;
+/// Typical body-text x-height in inches (10.5 pt type, x-height ~0.48 em), used to turn a
+/// measured x-height into a resolution for Tesseract.
+const TYPICAL_X_HEIGHT_INCHES: f32 = 10.5 / 72.0 * 0.48;
+
+/// A page ready for Tesseract.
+struct Prepared<'a> {
+    image: std::borrow::Cow<'a, GrayImage>,
+    /// Factor from page pixels to `image` pixels.
+    scale: f32,
+    ppi: u32,
+    x_height: Option<f32>,
+}
+
+fn prepare<'a>(page: &'a GrayImage, ppi: u32, options: &ReadOptions) -> Prepared<'a> {
+    let unchanged = |x_height| Prepared {
+        image: std::borrow::Cow::Borrowed(page),
+        scale: 1.0,
+        ppi,
+        x_height,
+    };
+    let Some(target) = options.target_x_height.filter(|target| *target > 0.0) else {
+        return unchanged(None);
+    };
+    let Some(x_height) = crate::scale::estimate_x_height(page) else {
+        return unchanged(None);
+    };
+    let scale = (target / x_height).clamp(MIN_SCALE, options.max_scale.clamp(MIN_SCALE, MAX_SCALE));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // positive, small
+    let resolution = |x_height: f32| (x_height / TYPICAL_X_HEIGHT_INCHES).round() as u32;
+    if (scale - 1.0).abs() <= SCALE_TOLERANCE {
+        return Prepared {
+            ppi: resolution(x_height),
+            ..unchanged(Some(x_height))
+        };
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )] // page sizes are far below 2^24
+    let (width, height) = (
+        (page.width as f32 * scale).round().max(1.0) as u32,
+        (page.height as f32 * scale).round().max(1.0) as u32,
+    );
+    Prepared {
+        image: std::borrow::Cow::Owned(crate::scale::resize(page, width, height)),
+        scale,
+        ppi: resolution(x_height * scale),
+        x_height: Some(x_height),
+    }
+}
+
+/// Maps a box from rescaled to page pixels.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // pixel coordinates
+fn unscale(bbox: BBox, scale: f32) -> BBox {
+    let map = |value: i32| (value as f32 / scale).round() as i32;
+    BBox {
+        left: map(bbox.left),
+        top: map(bbox.top),
+        right: map(bbox.right),
+        bottom: map(bbox.bottom),
     }
 }
 

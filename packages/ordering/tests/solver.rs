@@ -94,6 +94,7 @@ fn line(text: &str, confidence: f32) -> OcrLine {
         bbox: BBox::default(),
         paragraph: 0,
         block: 0,
+        layout_suspect: false,
     }
 }
 

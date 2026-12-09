@@ -20,7 +20,10 @@ log                 = { workspace = true }
 thiserror           = { workspace = true }
 
 [dev-dependencies]
-bocr_ocr = { workspace = true, features = ["testing"] }
+bocr_ocr      = { workspace = true, features = ["testing"] }
+bocr_ordering = { workspace = true }
+bocr_ordering_models = { workspace = true }
+bocr_vision   = { workspace = true }
 
 [features]
 default          = []

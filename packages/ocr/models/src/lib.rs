@@ -70,6 +70,13 @@ pub struct OcrLine {
     pub paragraph: u32,
     /// Block index on the page.
     pub block: u32,
+    /// Whether the line's geometry shows it was misread even if its words look fine: a hole
+    /// between words (glare, occlusion), words jumping between text rows (page curl mixed two
+    /// lines), or another body line on the same row. Set by OCR interpretation; readings
+    /// stored before this check existed load as `false` (text plausibility is still
+    /// recomputed from the words).
+    #[serde(default)]
+    pub layout_suspect: bool,
 }
 
 impl OcrLine {

@@ -26,6 +26,19 @@ pub const MIN_CHECKED_LEN: usize = 3;
 /// Fewer checkable words than this make the dictionary ratio unreliable (no Garbled issue).
 const MIN_CHECKED_WORDS: usize = 10;
 
+/// More than this fraction of suspect body lines raises [`QualityIssue::Garbled`].
+///
+/// Suspect lines are judged by [`crate::assess_line`]; the issue caps the grade at
+/// Acceptable even when the page as a whole reads well: garble is often local (a curled
+/// corner, glare on a few lines).
+pub const SUSPECT_LINES_GARBLED: f32 = 0.08;
+/// More than this fraction of suspect body lines makes the page Poor.
+pub const SUSPECT_LINES_POOR: f32 = 0.3;
+/// Fewest body lines for the suspect-line fraction to count.
+const MIN_ASSESSED_LINES: u32 = 3;
+/// Score lost per unit of suspect-line fraction.
+const PENALTY_SUSPECT_LINES: f32 = 0.6;
+
 /// Body word count below this raises [`QualityIssue::LittleText`] unless the page plausibly
 /// ends a chapter (a novel page has ~250-400 words).
 pub const LITTLE_TEXT_WORDS: u32 = 40;
@@ -132,10 +145,13 @@ fn metric_issues(metrics: &FrameMetrics, issues: &mut Vec<QualityIssue>) -> f32 
 /// `score = 0.45 * confidence + 0.35 * dictionary + 0.20 * text_amount - penalties`, where
 /// the components ramp linearly: mean word confidence 50 -> 90, dictionary ratio
 /// 0.5 -> 0.92, body words 0 -> 150 (full if a short page plausibly ends a chapter).
-/// Penalties: blurry 0.10, glare 0.08, clipped 0.10, no page number 0.05.
-/// Grade: [`GOOD_SCORE`] / [`ACCEPTABLE_SCORE`] thresholds; `LowConfidence`, `Garbled`,
-/// `LittleText` and `Clipped` cap the grade at Acceptable; a page without words or with mean
-/// confidence below [`UNUSABLE_CONFIDENCE`] is Poor. A missing page number only costs a
+/// Penalties: blurry 0.10, glare 0.08, clipped 0.10, no page number 0.05, and 0.6 times the
+/// fraction of suspect body lines ([`crate::assess_line`], counted from 3 lines on).
+/// Grade: [`GOOD_SCORE`] / [`ACCEPTABLE_SCORE`] thresholds; `LowConfidence`, `Garbled`
+/// (dictionary ratio below [`GARBLED_RATIO`] or more than [`SUSPECT_LINES_GARBLED`] suspect
+/// lines), `LittleText` and `Clipped` cap the grade at Acceptable; a page without words,
+/// with mean confidence below [`UNUSABLE_CONFIDENCE`] or more than [`SUSPECT_LINES_POOR`]
+/// suspect lines is Poor. A missing page number only costs a
 /// little score.
 #[must_use]
 pub fn grade(
@@ -161,11 +177,20 @@ pub fn grade(
     let (checked, known) = dictionary_counts(&words);
     let dictionary_ratio = ratio(known, checked);
 
+    let check = crate::assess::TextCheck::of(body.iter().copied());
+    let suspect_lines = if check.lines >= MIN_ASSESSED_LINES {
+        check.suspect_fraction
+    } else {
+        0.0
+    };
+
     let mut issues = Vec::new();
     if mean_confidence < LOW_CONFIDENCE {
         issues.push(QualityIssue::LowConfidence);
     }
-    if checked >= MIN_CHECKED_WORDS && dictionary_ratio < GARBLED_RATIO {
+    if (checked >= MIN_CHECKED_WORDS && dictionary_ratio < GARBLED_RATIO)
+        || suspect_lines > SUSPECT_LINES_GARBLED
+    {
         issues.push(QualityIssue::Garbled);
     }
     let short_ok =
@@ -180,7 +205,7 @@ pub fn grade(
     if word_count < LITTLE_TEXT_WORDS && !short_ok {
         issues.push(QualityIssue::LittleText);
     }
-    let mut penalty = 0.0;
+    let mut penalty = PENALTY_SUSPECT_LINES * suspect_lines;
     if !has_number {
         issues.push(QualityIssue::NoPageNumber);
         penalty += PENALTY_NO_NUMBER;
@@ -198,7 +223,10 @@ pub fn grade(
     ) - penalty)
         .clamp(0.0, 1.0);
 
-    let mut grade = if word_count == 0 || mean_confidence < UNUSABLE_CONFIDENCE {
+    let mut grade = if word_count == 0
+        || mean_confidence < UNUSABLE_CONFIDENCE
+        || suspect_lines > SUSPECT_LINES_POOR
+    {
         QualityGrade::Poor
     } else if score >= GOOD_SCORE {
         QualityGrade::Good

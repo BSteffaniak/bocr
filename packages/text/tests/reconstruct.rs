@@ -27,8 +27,11 @@ fn page(key: PageKey, label: u32, lines: &[&str]) -> Slot {
                 confidence: 90.0,
                 source: key,
                 source_line: u32::try_from(index).unwrap(),
+                plausibility: 1.0,
+                suspect: false,
             })
             .collect(),
+        suspect_lines: 0,
     })
 }
 

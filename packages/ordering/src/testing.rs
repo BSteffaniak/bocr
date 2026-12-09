@@ -575,6 +575,7 @@ fn ocr_line(words: Vec<(String, f32)>, confidence: f32, paragraph: u32, row: i32
         },
         paragraph,
         block: 0,
+        layout_suspect: false,
     }
 }
 
