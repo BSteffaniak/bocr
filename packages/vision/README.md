@@ -6,8 +6,9 @@ Live page detection, quality scoring and page image cleanup for bocr.
 
 * `FrameAnalyzer::new(AnalyzerConfig)` / `analyze(&GrayImage, timestamp_ms) -> FrameAnalysis` /
   `reset()`: per analysis frame (already upright). Finds the page (or the left and right pages of
-  a spread), measures quality, fingerprints the content and derives `CaptureHint`s. About 8 ms
-  for a 1280x720 frame in release on a desktop CPU.
+  a spread), measures quality, fingerprints the content and derives `CaptureHint`s. About 5 ms
+  for a synthetic 1280x720 frame and 14 ms for a real 720x1280 portrait preview, in release on
+  a desktop CPU.
 * `detect_pages` / `detect_pages_with(image, &AnalyzerConfig) -> PageDetection`: outline and
   spread split only.
 * `process_still(still, regions, &ProcessConfig) -> Vec<ProcessedPage>`: rectify each region of
@@ -26,12 +27,24 @@ Live page detection, quality scoring and page image cleanup for bocr.
 * **Text-block fallback**: used when there is no page-sized bright region, or when the paper fills
   the whole frame. The region is the padded 2nd–98th percentile bounding box of text-like
   components. Without text, the frame inset by 2% is used.
-* **Spread**: checked when outline aspect is between 1.15 and 2.2, or when two paper components
-  were merged. The outline is rectified and two column profiles are taken: brightness and ink.
-  A gutter is either a brightness valley at least 10 levels below *both* side bands, or a
-  text-free band (ink below 20% of the sides). The valley is searched in 38–62% of the width.
-  The split line runs between the valley positions in the top and bottom halves, so a tilted
-  gutter is followed.
+* **Gutter** (`gutter.rs`): every outline is searched, because a page framed alone usually shows
+  part of its neighbour at one side, and the paper mask merges both. The outline is rectified at
+  most 320 px wide. Text-like components give a column text profile in 8 horizontal bands; the
+  paper level (60th percentile per column) is taken in 4 bands.
+  * Neighbour with text: the bands are sheared (up to 8% of the width over the height, the
+    gutter is often slanted) and the shear opening the widest text-free gap between the main
+    text block (largest text mass) and another block is used. The gap counts as a gutter when
+    the paper is shaded at least 10 levels near it, or when the text rows on both sides do not
+    correlate (> 0.3 means lines continue across, i.e. one page).
+  * Blank neighbour: in the margin between the main text block and the outline edge, the paper
+    column that is darkest relative to both sides (10 levels below the main page's paper, 3
+    below the far side) in each band; a line is fitted through the bands that agree.
+  * The main page is cut at the gutter. The neighbour becomes a region of its own (`Left` and
+    `Right`, `is_spread`) only when its visible text is at least 30% as wide as the main text
+    block; otherwise it is dropped. A real spread is the case where both sides hold a full page.
+  * Without enough text, the old central check is used: outline aspect between 1.15 and 2.2 (or
+    two merged paper components) and a brightness valley or text-free band in 38–62% of the
+    width.
 * **Metrics** are computed on the rectified region at analysis resolution:
   * Ink is any pixel darker than 88% of its local mean.
   * Text-like components are ink components at most 8% of the region height that don't touch
@@ -39,8 +52,7 @@ Live page detection, quality scoring and page image cleanup for bocr.
   * `sharpness`: variance of the Laplacian over text cells.
   * `glare_fraction`: share of pixels at or above 250.
   * `text_density`: share of cells that contain text.
-  * `occlusion`: dark blobs (below 70% of the 85th-percentile paper level), at least 2% of the
-    area and 10% of the side, entering from a border other than the gutter.
+  * `occlusion`: share of the text block hidden by occluders (see **Occluders**).
   * `text_height_px`: median component height, measured on a full-resolution centre patch of the
     *frame* (at most 256 px) and expressed in frame pixels.
   * `motion`: mean absolute difference from the previous downscaled frame inside the region's
@@ -48,10 +60,29 @@ Live page detection, quality scoring and page image cleanup for bocr.
 * **Hints** (thresholds are in `AnalyzerConfig`):
   * `HoldStill`: motion above 6, or sharpness below 1000 when there is text.
   * `ReduceGlare`: glare above 1%.
-  * `MoveBack`: a corner within 1.5% of the frame border.
+  * `MoveBack` (`clipped`): the page's *text* runs off the frame: at least 5 printed components
+    (darker than 72% of their surroundings, text-sized) within 1.5% of a frame border, inside the
+    page and spread over at least 25% of the page along that border. Paper (margins, the book
+    edge, the neighbouring page) reaching the border does not count, nor do a ring or finger
+    creases.
   * `MoveCloser`: `text_height_px * still_width(4000) / frame_width` is below 18.
-  * `Occluded`: occlusion above 3%.
+  * `Occluded`: occlusion above 5%.
   * `TooDark`: mean brightness below 70.
+* **Occluders** (`occlusion.rs`; hands, fingers, anything in front of the page): the region (at
+  most 320 px wide for stills) is divided into cells of 1/48 of its width. Per cell: does it hold
+  printed text, and the mean tone of its non-ink pixels. Cells with print are certainly paper, so
+  the paper level expected at every cell is interpolated from nearby text cells. A blank cell
+  deviates when its tone differs from that by 14 levels (skin is darker in shadow and often
+  brighter where lit). Seeds are deviating components inside the text block (where blank paper
+  is only word and paragraph gaps, which match the paper tone); they grow through cells
+  deviating by 7 levels inside the block and 14 in the margins. Only the part where text lines
+  run (per-row text span of nearby rows) is kept. Dropped: thin lines; components lying mostly
+  along a page edge (background at a corner); components with more than 75% of their cells next
+  to print (blurred print, shading over the text: a hand is a solid blob, mostly away from
+  print); and narrow bands (at most 1/5 of the width, at least 40% of the text height) with more
+  than 40% next to print (gutter or curl shading, the dark margin beside the line starts); gaps are closed and holes
+  filled. `ProcessedPage::occluded` gets one box per horizontal strip (1/16 of the height) of
+  each occluder, grown by one cell, in pixels of `gray`.
 * **Fingerprint**: a dHash (9x8) of the region's ink mask with a 3% inset. Using the ink mask
   instead of brightness ignores gutter shading and lighting.
 * **Stills**: steps run in this order:
@@ -68,8 +99,17 @@ Live page detection, quality scoring and page image cleanup for bocr.
 
 `tests/scenes.rs` renders synthetic scenes procedurally (`tests/support`). The scenes have a
 textured background, pages under perspective, word-blob text, gutter shading, blur, glare, a
-hand, a cut-off page, tiny text, darkness and a page that fills the frame. To print timing:
+hand, light and dark fingers, partly visible neighbouring pages (with text or blank), a cut-off
+page, tiny text, darkness and a page that fills the frame. To print timing:
 
 ```sh
 cargo test --release -p bocr_vision --test scenes -- --ignored --nocapture
+```
+
+`tests/recorded.rs` checks gutters, clipping and hand masks on a real recorded session
+(`fixtures/recorded/marriage-family-life/session-1`, not in the repository; the tests are
+ignored and skip when it is absent):
+
+```sh
+cargo test --release -p bocr_vision --test recorded -- --ignored --nocapture
 ```

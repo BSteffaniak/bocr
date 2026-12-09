@@ -204,11 +204,13 @@ pub struct FrameMetrics {
     pub glare_fraction: f32,
     /// Mean luminance of the region (0-255).
     pub brightness: f32,
-    /// Whether the page outline touches the frame border (page cut off).
+    /// Whether the page's text runs off the frame border (text cut off). Paper reaching the
+    /// border (margins, the book edge, a neighbouring page) does not count.
     pub clipped: bool,
     /// Estimated text x-height in pixels of the analysis frame.
     pub text_height_px: f32,
-    /// Fraction of the expected text area that appears covered (hands, shadows).
+    /// Fraction of the expected text area (the text block) covered by hands, fingers or
+    /// anything else in front of the page, light or dark.
     pub occlusion: f32,
     /// Fraction of the region that contains text-like structure.
     pub text_density: f32,

@@ -12,9 +12,10 @@ use bocr_vision_models::{
     CaptureHint, FrameAnalysis, FrameMetrics, GrayImage, PageSide, Quad, RegionAnalysis,
 };
 
+use crate::clip::text_clipped;
 use crate::detect::{Corners, detect_small, normalize};
 use crate::imaging::{Homography, downscale, quad_size, warp_quad};
-use crate::metrics::{GutterEdge, analyze_region, text_height};
+use crate::metrics::{analyze_region, text_height};
 use crate::motion::{Shift, estimate_shift};
 
 /// Thresholds for detection and capture hints.
@@ -50,12 +51,15 @@ pub struct AnalyzerConfig {
     pub max_glare_fraction: f32,
     /// [`CaptureHint::TooDark`] when the region mean luminance is below this (default 50).
     pub min_brightness: f32,
-    /// [`CaptureHint::Occluded`] when large dark blobs entering from the region border cover
-    /// more than this fraction of it (default 0.05). Advice only (fingers holding the book are
-    /// normal; other shots fill in what they cover).
+    /// [`CaptureHint::Occluded`] when hands, fingers or other objects in front of the page
+    /// (dark or light: anything whose tone differs from the paper over the text block) cover
+    /// more than this fraction of the region (default 0.05). Advice only (fingers holding the
+    /// book are normal; other shots fill in what they cover).
     pub max_occlusion: f32,
-    /// [`CaptureHint::MoveBack`] when a page corner lies within this fraction of the frame
-    /// border (default 0.015). Advice only: partial shots of a page are stitched together.
+    /// [`CaptureHint::MoveBack`] when the page's text lies within this fraction of the frame
+    /// border, i.e. text runs off the frame (default 0.015). Paper reaching the border (a page
+    /// held close, the book edge, a neighbouring page) does not count. Advice only: partial
+    /// shots of a page are stitched together.
     pub clip_margin: f32,
     /// Width in pixels of the still capture the frame previews (default 4000); used to
     /// extrapolate the text height.
@@ -178,18 +182,13 @@ impl FrameAnalyzer {
             (qw.round() as usize).max(8),
             (qh.round() as usize).max(8),
         );
-        let gutter = match side {
-            PageSide::Single => GutterEdge::None,
-            PageSide::Left => GutterEdge::Right,
-            PageSide::Right => GutterEdge::Left,
-        };
-        let stats = analyze_region(&rect, gutter);
+        let stats = analyze_region(&rect);
         let quad = normalize(corners, small);
         let mut metrics = stats.metrics;
         let to_frame = frame.width as f32 / small.width.max(1) as f32;
         metrics.text_height_px =
             frame_text_height(frame, small, corners).unwrap_or(metrics.text_height_px * to_frame);
-        metrics.clipped = touches_border(&quad, self.config.clip_margin);
+        metrics.clipped = text_clipped(small, corners, self.config.clip_margin);
         metrics.motion = previous.map_or(0.0, |p| mean_abs_diff(p, small, bounds(corners, small)));
         let has_text = stats.text_components >= MIN_TEXT_COMPONENTS;
         let still_text_height =

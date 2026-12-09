@@ -13,6 +13,7 @@
 use bocr_vision_models::{GrayImage, PageSide, Point, Quad};
 
 use crate::analyzer::AnalyzerConfig;
+use crate::gutter::{MainSide, Split, find_split};
 use crate::imaging::{
     Component, Homography, Labels, dilate, downscale, erode, histogram, label_components, otsu,
     quad_size, warp_quad,
@@ -79,36 +80,74 @@ pub fn to_pixels(quad: &Quad, image: &GrayImage) -> Corners {
 pub fn detect_small(small: &GrayImage, config: &AnalyzerConfig) -> PixelDetection {
     let (outer, merged) = outline_at_half_resolution(small, config)
         .unwrap_or_else(|| (text_block_outline(small), false));
+    let single = || PixelDetection {
+        is_spread: false,
+        regions: vec![(PageSide::Single, outer)],
+    };
     let (qw, qh) = quad_size(&outer);
+    let (rw, rh) = (qw.round() as usize, qh.round() as usize);
+    if rw < 40 || rh < 20 {
+        return single();
+    }
     let aspect = qw / qh.max(1.0);
     let in_range = (config.spread_min_aspect..=config.spread_max_aspect).contains(&aspect);
-    let gutter = if merged || in_range {
-        find_gutter(small, &outer, config)
-    } else {
-        None
-    };
-    let split = gutter.and_then(|(top, bottom)| {
-        let map = Homography::square_to_quad(&outer)?;
-        Some((map.map(top, 0.0), map.map(bottom, 1.0)))
+    // The gutter only needs ~0.5% precision: search it on a copy at most SPLIT_WIDTH wide.
+    let scale = (SPLIT_WIDTH / qw).min(1.0);
+    let (sw, sh) = (
+        ((qw * scale).round() as usize).max(rw.min(40)),
+        ((qh * scale).round() as usize).max(rh.min(20)),
+    );
+    let rect = warp_quad(small, &outer, sw, sh);
+    let split = find_split(&rect, config.gutter_min_shading).or_else(|| {
+        (merged || in_range)
+            .then(|| find_gutter(&rect, config))
+            .flatten()
+            .map(|(top, bottom)| Split {
+                top,
+                bottom,
+                main: MainSide::Left,
+                keep_other: true,
+                depth: 0.0,
+            })
     });
-    match split {
-        Some((gt, gb)) => {
-            let [tl, tr, br, bl] = outer;
-            log::trace!("vision.detect.spread aspect={aspect:.2} merged={merged}");
-            PixelDetection {
-                is_spread: true,
-                regions: vec![
-                    (PageSide::Left, [tl, gt, gb, bl]),
-                    (PageSide::Right, [gt, tr, br, gb]),
-                ],
-            }
+    let Some(split) = split else {
+        return single();
+    };
+    let Some(map) = Homography::square_to_quad(&outer) else {
+        return single();
+    };
+    let (gt, gb) = (map.map(split.top, 0.0), map.map(split.bottom, 1.0));
+    let [tl, tr, br, bl] = outer;
+    let left = [tl, gt, gb, bl];
+    let right = [gt, tr, br, gb];
+    log::trace!(
+        "vision.detect.gutter aspect={aspect:.2} merged={merged} top={:.3} bottom={:.3} \
+         main={:?} keep_other={} depth={:.1}",
+        split.top,
+        split.bottom,
+        split.main,
+        split.keep_other,
+        split.depth
+    );
+    if split.keep_other {
+        PixelDetection {
+            is_spread: true,
+            regions: vec![(PageSide::Left, left), (PageSide::Right, right)],
         }
-        None => PixelDetection {
+    } else {
+        let main = match split.main {
+            MainSide::Left => left,
+            MainSide::Right => right,
+        };
+        PixelDetection {
             is_spread: false,
-            regions: vec![(PageSide::Single, outer)],
-        },
+            regions: vec![(PageSide::Single, main)],
+        }
     }
 }
+
+/// Width at which an outline is searched for a gutter.
+const SPLIT_WIDTH: f32 = 320.0;
 
 /// Width at which the paper mask is segmented: the outline only needs ~0.5% precision, and
 /// morphology + labeling dominate detection time.
@@ -441,14 +480,9 @@ fn column_profiles(rect: &GrayImage) -> Profiles {
 /// brightness profile or a text-free band in the column ink profile.
 ///
 /// Returns the gutter position (fraction of the outline width) at the top and bottom edge.
-fn find_gutter(small: &GrayImage, outer: &Corners, config: &AnalyzerConfig) -> Option<(f32, f32)> {
-    let (qw, qh) = quad_size(outer);
-    let (rw, rh) = (qw.round() as usize, qh.round() as usize);
-    if rw < 40 || rh < 20 {
-        return None;
-    }
-    let rect = warp_quad(small, outer, rw, rh);
-    let profiles = column_profiles(&rect);
+fn find_gutter(rect: &GrayImage, config: &AnalyzerConfig) -> Option<(f32, f32)> {
+    let (rw, rh) = (rect.width as usize, rect.height as usize);
+    let profiles = column_profiles(rect);
     let combine = |p: &[Vec<f32>; 2], average: bool| -> Vec<f32> {
         p[0].iter()
             .zip(&p[1])

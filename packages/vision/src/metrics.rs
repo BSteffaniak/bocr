@@ -10,7 +10,8 @@
 
 use bocr_vision_models::{FrameMetrics, GrayImage};
 
-use crate::imaging::{Integral, histogram, label_components, percentile, resize_area};
+use crate::imaging::{Integral, Labels, histogram, label_components, percentile, resize_area};
+use crate::occlusion::find_occluders_with;
 
 /// Pixels at or above this value count as clipped highlights (glare).
 pub const GLARE_LEVEL: u8 = 250;
@@ -18,19 +19,8 @@ pub const GLARE_LEVEL: u8 = 250;
 /// A pixel is ink when it is darker than this percentage of its local mean.
 const INK_PERCENT_OF_LOCAL_MEAN: u64 = 88;
 
-/// A pixel belongs to an occluder candidate when darker than this percentage of the paper level.
-const OCCLUDER_PERCENT_OF_PAPER: u32 = 70;
-
 /// Text-like components are at most this fraction of the region height tall.
 const MAX_TEXT_HEIGHT_FRACTION: f32 = 0.08;
-
-/// Which edge of a region is the book gutter (shading there is not an occlusion).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GutterEdge {
-    None,
-    Left,
-    Right,
-}
 
 /// Measurements of one rectified region.
 #[derive(Clone, Copy, Debug, Default)]
@@ -56,7 +46,7 @@ pub const fn hamming(a: u64, b: u64) -> u32 {
 /// of `image`.
 #[must_use]
 pub fn region_metrics(image: &GrayImage) -> FrameMetrics {
-    analyze_region(image, GutterEdge::None).metrics
+    analyze_region(image).metrics
 }
 
 /// Local-mean window half size used for ink detection in a `w x h` region.
@@ -92,8 +82,7 @@ struct TextAnalysis {
     density: f32,
 }
 
-fn analyze_text(ink: &[u8], w: usize, h: usize, cell: usize) -> TextAnalysis {
-    let labels = label_components(ink, w, h, true);
+fn analyze_text(labels: &Labels, w: usize, h: usize, cell: usize) -> TextAnalysis {
     let max_height = ((h as f32 * MAX_TEXT_HEIGHT_FRACTION) as u32).max(3);
     let max_width = (w as u32 * 9 / 10).max(1);
     let is_text: Vec<bool> = labels
@@ -148,7 +137,8 @@ pub fn text_height(image: &GrayImage, half_window: usize) -> (f32, usize) {
         return (0.0, 0);
     }
     let ink = ink_mask(image, half_window);
-    let text = analyze_text(&ink, w, h, (2 * half_window).max(4));
+    let labels = label_components(&ink, w, h, true);
+    let text = analyze_text(&labels, w, h, (2 * half_window).max(4));
     (text.median_height, text.count)
 }
 
@@ -181,44 +171,6 @@ fn laplacian_variance(image: &GrayImage, text: &TextAnalysis) -> f32 {
     let mean = sum as f64 / count as f64;
     let mean_sq = sum_sq as f64 / count as f64;
     mean.mul_add(-mean, mean_sq).max(0.0) as f32
-}
-
-/// Fraction of the region covered by large dark blobs entering from a (non-gutter) border.
-fn occlusion(image: &GrayImage, paper: u8, gutter: GutterEdge) -> f32 {
-    let (w, h) = (image.width as usize, image.height as usize);
-    let threshold = u32::from(paper) * OCCLUDER_PERCENT_OF_PAPER / 100;
-    let mask: Vec<u8> = image
-        .data
-        .iter()
-        .map(|&p| u8::from(u32::from(p) < threshold))
-        .collect();
-    let labels = label_components(&mask, w, h, true);
-    let total = (w * h) as f32;
-    let min_area = total * 0.02;
-    let min_dim = w.min(h) as f32 * 0.10;
-    let mut covered = 0u32;
-    for c in &labels.components {
-        let (cw, ch) = (c.width() as f32, c.height() as f32);
-        if (c.area as f32) < min_area || cw.min(ch) < min_dim || c.area as f32 / (cw * ch) < 0.3 {
-            continue;
-        }
-        let in_gutter_strip = match gutter {
-            GutterEdge::None => false,
-            GutterEdge::Left => (c.max_x as f32) <= w as f32 * 0.2,
-            GutterEdge::Right => (c.min_x as f32) >= w as f32 * 0.8,
-        };
-        if in_gutter_strip {
-            continue;
-        }
-        let left = c.min_x == 0 && gutter != GutterEdge::Left;
-        let right = c.max_x as usize + 1 >= w && gutter != GutterEdge::Right;
-        let top = c.min_y == 0;
-        let bottom = c.max_y as usize + 1 >= h;
-        if left || right || top || bottom {
-            covered += c.area;
-        }
-    }
-    covered as f32 / total
 }
 
 /// 64-bit difference hash of the ink layout (inset by 3% to ignore outline jitter).
@@ -258,7 +210,7 @@ const MIN_CONTRAST: f32 = 24.0;
 const REFERENCE_CONTRAST: f32 = 160.0;
 
 /// Measures a rectified region.
-pub fn analyze_region(image: &GrayImage, gutter: GutterEdge) -> RegionStats {
+pub fn analyze_region(image: &GrayImage) -> RegionStats {
     let (w, h) = (image.width as usize, image.height as usize);
     if w < 8 || h < 8 {
         return RegionStats::default();
@@ -274,7 +226,8 @@ pub fn analyze_region(image: &GrayImage, gutter: GutterEdge) -> RegionStats {
     let paper = percentile(&hist, 0.85);
     let half_window = ink_half_window(w, h);
     let ink = ink_mask(image, half_window);
-    let text = analyze_text(&ink, w, h, (2 * half_window).max(4));
+    let labels = label_components(&ink, w, h, true);
+    let text = analyze_text(&labels, w, h, (2 * half_window).max(4));
     let contrast =
         f32::from(paper.saturating_sub(percentile(&hist, INK_PERCENTILE))).max(MIN_CONTRAST);
     let metrics = FrameMetrics {
@@ -287,7 +240,7 @@ pub fn analyze_region(image: &GrayImage, gutter: GutterEdge) -> RegionStats {
         brightness: sum as f32 / total,
         clipped: false,
         text_height_px: text.median_height,
-        occlusion: occlusion(image, paper, gutter),
+        occlusion: find_occluders_with(image, &ink, &labels).fraction,
         text_density: text.density,
     };
     RegionStats {

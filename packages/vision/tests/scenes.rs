@@ -6,10 +6,13 @@ mod support;
 
 use bocr_vision::models::{CaptureHint, FrameAnalysis, GrayImage, PageSide, Quad};
 use bocr_vision::{
-    AnalyzerConfig, FrameAnalyzer, ProcessConfig, decode_image, detect_pages, encode_jpeg, hamming,
-    process_still,
+    AnalyzerConfig, FrameAnalyzer, ProcessConfig, decode_image, detect_pages, downscale,
+    encode_jpeg, hamming, process_still,
 };
-use support::{SINGLE_QUAD, SPREAD_QUAD, Scene, scaled, shifted, single_page, spread};
+use support::{
+    Finger, PORTRAIT, PORTRAIT_PAGE, SINGLE_QUAD, SPREAD_QUAD, Scene, neighbour, scaled, shifted,
+    single_page, spread,
+};
 
 const W: u32 = 1280;
 const H: u32 = 720;
@@ -166,10 +169,11 @@ fn glare_is_reported() {
 
 #[test]
 fn cut_off_page_asks_to_move_back() {
+    // The top text lines run off the frame (the text starts 8% down the page).
     let scene = Scene::new(
         W,
         H,
-        vec![single_page(1, shifted(SINGLE_QUAD, 0.0, -80.0), X_HEIGHT)],
+        vec![single_page(1, shifted(SINGLE_QUAD, 0.0, -120.0), X_HEIGHT)],
     );
     let analysis = analyze(&scene.render());
     let region = &analysis.regions[0];
@@ -386,6 +390,278 @@ fn jpeg_round_trip() {
     assert!(decode_image(b"not an image").is_err());
 }
 
+/// A portrait shot of `main` with part of the neighbouring page visible on one side.
+fn neighbour_scene(main: [(f32, f32); 4], seed: u64, left: bool, blank: bool) -> Scene {
+    let mut page = single_page(seed, main, 0.011);
+    let other = neighbour(&mut page, seed + 100, left, blank, 0.011);
+    let mut scene = Scene::new(PORTRAIT.0, PORTRAIT.1, vec![other, page]);
+    scene.seed = seed;
+    scene
+}
+
+/// Gutter-side x of a region (normalized): its left edge when the neighbour is on the left.
+fn gutter_x(quad: &Quad, left: bool) -> (f32, f32) {
+    let [tl, tr, br, bl] = quad.corners;
+    if left { (tl.x, bl.x) } else { (tr.x, br.x) }
+}
+
+fn assert_gutter(quad: &Quad, main: [(f32, f32); 4], left: bool, what: &str) {
+    let w = PORTRAIT.0 as f32;
+    let (top, bottom) = gutter_x(quad, left);
+    let (et, eb) = if left {
+        (main[0].0 / w, main[3].0 / w)
+    } else {
+        (main[1].0 / w, main[2].0 / w)
+    };
+    assert!(
+        (top - et).abs() <= 0.02 && (bottom - eb).abs() <= 0.02,
+        "{what}: gutter ({top:.3}, {bottom:.3}) expected ({et:.3}, {eb:.3}): {quad:?}"
+    );
+}
+
+#[test]
+fn partial_neighbour_page_is_cut_off_and_dropped() {
+    for (left, blank) in [(true, false), (false, false), (true, true), (false, true)] {
+        for seed in [30, 31] {
+            let what = format!("left={left} blank={blank} seed={seed}");
+            let frame = neighbour_scene(PORTRAIT_PAGE, seed, left, blank).render();
+            let analysis = analyze(&frame);
+            assert!(!analysis.is_spread, "{what}: {analysis:#?}");
+            assert_eq!(analysis.regions.len(), 1, "{what}: {analysis:#?}");
+            let region = &analysis.regions[0];
+            assert_eq!(region.side, PageSide::Single, "{what}");
+            assert_gutter(&region.quad, PORTRAIT_PAGE, left, &what);
+            assert!(!region.metrics.clipped, "{what}: {region:#?}");
+            assert!(region.hints.is_empty(), "{what}: {region:#?}");
+            let detection = detect_pages(&frame);
+            assert_eq!(detection.regions.len(), 1, "{what}: {detection:?}");
+            assert_gutter(&detection.regions[0].1, PORTRAIT_PAGE, left, &what);
+        }
+    }
+}
+
+#[test]
+fn wide_neighbour_page_with_text_is_kept_as_its_own_region() {
+    // The framed page sits right of centre; half of the previous page shows on the left.
+    let main = [
+        (330.0, 300.0),
+        (690.0, 306.0),
+        (700.0, 860.0),
+        (320.0, 854.0),
+    ];
+    let frame = neighbour_scene(main, 40, true, false).render();
+    let analysis = analyze(&frame);
+    assert!(analysis.is_spread, "{analysis:#?}");
+    let sides: Vec<PageSide> = analysis.regions.iter().map(|r| r.side).collect();
+    assert_eq!(sides, vec![PageSide::Left, PageSide::Right]);
+    assert_gutter(&analysis.regions[1].quad, main, true, "right region");
+    let detection = detect_pages(&frame);
+    assert!(detection.is_spread, "{detection:?}");
+}
+
+fn page_point(quad: [(f32, f32); 4], (u, v): (f32, f32)) -> (f32, f32) {
+    let [tl, tr, br, bl] = quad;
+    let top = (tl.0 + (tr.0 - tl.0) * u, tl.1 + (tr.1 - tl.1) * u);
+    let bottom = (bl.0 + (br.0 - bl.0) * u, bl.1 + (br.1 - bl.1) * u);
+    (
+        top.0 + (bottom.0 - top.0) * v,
+        top.1 + (bottom.1 - top.1) * v,
+    )
+}
+
+/// Two fingers entering a page from `side` ("left", "right", "bottom"), in page coordinates:
+/// `(from, tip)` pairs.
+fn finger_paths(side: &str) -> Vec<((f32, f32), (f32, f32))> {
+    match side {
+        "left" => vec![((-0.4, 0.30), (0.32, 0.33)), ((-0.4, 0.42), (0.28, 0.44))],
+        "right" => vec![((1.4, 0.55), (0.62, 0.52)), ((1.4, 0.67), (0.66, 0.64))],
+        _ => vec![((0.38, 1.4), (0.40, 0.70)), ((0.56, 1.4), (0.55, 0.74))],
+    }
+}
+
+fn hand_scene(quad: [(f32, f32); 4], width: u32, height: u32, side: &str, tone: f32) -> Scene {
+    let mut scene = Scene::new(width, height, vec![single_page(5, quad, X_HEIGHT)]);
+    let page_width = quad[1].0 - quad[0].0;
+    scene.fingers = finger_paths(side)
+        .into_iter()
+        .map(|(from, to)| Finger {
+            from: page_point(quad, from),
+            to: page_point(quad, to),
+            radius: page_width * 0.05,
+            tone,
+        })
+        .collect();
+    scene
+}
+
+/// Light (close to the 212 paper) and dark fingers.
+const FINGER_TONES: [f32; 3] = [196.0, 150.0, 95.0];
+
+#[test]
+fn fingers_on_the_page_raise_occluded() {
+    // Portrait previews as the phone takes them (the page is ~400 analysis pixels wide).
+    for side in ["left", "right", "bottom"] {
+        for tone in FINGER_TONES {
+            let frame = hand_scene(PORTRAIT_PAGE, PORTRAIT.0, PORTRAIT.1, side, tone).render();
+            let analysis = analyze(&frame);
+            let region = &analysis.regions[0];
+            assert!(
+                region.hints.contains(&CaptureHint::Occluded),
+                "{side} tone {tone}: {region:#?}"
+            );
+        }
+    }
+}
+
+fn covered(page: &bocr_vision::models::ProcessedPage, (u, v): (f32, f32)) -> bool {
+    let (x, y) = (
+        (u * page.gray.width as f32) as u32,
+        (v * page.gray.height as f32) as u32,
+    );
+    page.occluded
+        .iter()
+        .any(|r| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
+}
+
+fn masked_fraction(page: &bocr_vision::models::ProcessedPage) -> f32 {
+    let (w, h) = (page.gray.width as usize, page.gray.height as usize);
+    let mut mask = vec![false; w * h];
+    for r in &page.occluded {
+        for y in r.top as usize..(r.bottom as usize).min(h) {
+            mask[y * w + r.left as usize..y * w + (r.right as usize).min(w)].fill(true);
+        }
+    }
+    mask.iter().filter(|&&m| m).count() as f32 / mask.len().max(1) as f32
+}
+
+fn given_region(quad: [(f32, f32); 4], width: u32, height: u32) -> [(PageSide, Quad); 1] {
+    [(
+        PageSide::Single,
+        Quad {
+            corners: quad.map(|(x, y)| bocr_vision::models::Point {
+                x: x / width as f32,
+                y: y / height as f32,
+            }),
+        },
+    )]
+}
+
+#[test]
+fn fingers_are_masked_in_processed_pages() {
+    let quad = scaled(SINGLE_QUAD, 2.0);
+    let config = ProcessConfig {
+        dewarp: false,
+        ..ProcessConfig::default()
+    };
+    for side in ["left", "right", "bottom"] {
+        for tone in FINGER_TONES {
+            let what = format!("{side} tone {tone}");
+            let still = hand_scene(quad, 2 * W, 2 * H, side, tone).render();
+            let pages =
+                process_still(&still, &given_region(quad, 2 * W, 2 * H), &config).expect("process");
+            let page = &pages[0];
+            for (from, tip) in finger_paths(side) {
+                // Tip and a point on the finger inside the page (on the side of the tip).
+                let inner = (
+                    tip.0 + (from.0 - tip.0) * 0.15,
+                    tip.1 + (from.1 - tip.1) * 0.15,
+                );
+                for point in [tip, inner] {
+                    let point = (point.0.clamp(0.0, 0.99), point.1.clamp(0.0, 0.99));
+                    assert!(
+                        covered(page, point),
+                        "{what}: {point:?} not masked: {:?}",
+                        page.occluded
+                    );
+                }
+            }
+            // Two fingers cover ~6% of the page; the boxes may be generous, not wild.
+            let fraction = masked_fraction(page);
+            assert!(fraction < 0.25, "{what}: {:.1}% masked", fraction * 100.0);
+            assert!(page.metrics.occlusion > 0.03, "{what}: {:?}", page.metrics);
+        }
+    }
+}
+
+#[test]
+fn clean_pages_and_paragraph_gaps_are_not_masked() {
+    let config = ProcessConfig {
+        dewarp: false,
+        ..ProcessConfig::default()
+    };
+    for seed in 20..26 {
+        let quad = scaled(SINGLE_QUAD, 2.0);
+        let mut scene = Scene::new(2 * W, 2 * H, vec![single_page(seed, quad, X_HEIGHT)]);
+        scene.seed = seed;
+        scene.noise = 4;
+        let pages = process_still(&scene.render(), &[], &config).expect("process");
+        for page in pages {
+            assert!(page.occluded.is_empty(), "seed {seed}: {:?}", page.occluded);
+            assert!(page.metrics.occlusion.abs() < f32::EPSILON, "seed {seed}");
+        }
+    }
+    // Both pages of a spread: the gutter shading is no occluder.
+    let quad = scaled(SPREAD_QUAD, 2.0);
+    let still = Scene::new(2 * W, 2 * H, vec![spread(10, quad, X_HEIGHT)]).render();
+    for page in process_still(&still, &[], &config).expect("process") {
+        assert!(
+            page.occluded.is_empty(),
+            "{:?} {:?}",
+            page.side,
+            page.occluded
+        );
+    }
+}
+
+#[test]
+fn gutter_shading_and_dark_margins_are_not_occluders() {
+    // Deep spine shading reaching over the line starts, on either side, with a strip of the
+    // (blank) neighbouring page included in the region as the old analyzer cut it.
+    let config = ProcessConfig {
+        dewarp: false,
+        ..ProcessConfig::default()
+    };
+    for (left, depth, width) in [(true, 0.45, 0.12), (false, 0.45, 0.12), (true, 0.6, 0.2)] {
+        let what = format!("left={left} depth={depth} width={width}");
+        let quad = scaled(SINGLE_QUAD, 2.0);
+        let mut page = single_page(7, quad, X_HEIGHT);
+        let mut other = neighbour(&mut page, 8, left, true, X_HEIGHT);
+        let edge = if left { 0.0 } else { 1.0 };
+        page.gutter = Some((edge, depth, width));
+        other.gutter = Some((1.0 - edge, depth, width));
+        let still = Scene::new(2 * W, 2 * H, vec![other, page]).render();
+        // The page plus 12% of the neighbour, as one region.
+        let [tl, tr, br, bl] = quad;
+        let strip = (tr.0 - tl.0) * 0.12;
+        let wide = if left {
+            [(tl.0 - strip, tl.1), tr, br, (bl.0 - strip, bl.1)]
+        } else {
+            [tl, (tr.0 + strip, tr.1), (br.0 + strip, br.1), bl]
+        };
+        for region in [quad, wide] {
+            let pages = process_still(&still, &given_region(region, 2 * W, 2 * H), &config)
+                .expect("process");
+            assert!(
+                pages[0].occluded.is_empty(),
+                "{what}: {:?}",
+                pages[0].occluded
+            );
+            assert!(
+                pages[0].metrics.occlusion < 0.01,
+                "{what}: {:?}",
+                pages[0].metrics
+            );
+        }
+        let frame = downscale(&still, W);
+        for region in analyze(&frame).regions {
+            assert!(
+                !region.hints.contains(&CaptureHint::Occluded),
+                "{what}: {region:#?}"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "timing smoke test; run with --release -- --ignored --nocapture"]
 fn analyze_timing_1280x720() {
@@ -401,6 +677,23 @@ fn analyze_timing_1280x720() {
     }
     let per_frame = start.elapsed().as_secs_f64() * 1000.0 / runs as f64;
     println!("analyze() 1280x720: {per_frame:.2} ms/frame");
+    assert!(per_frame < 100.0);
+    // Portrait previews with a neighbouring page and a hand (the common real shot).
+    let mut portrait = neighbour_scene(PORTRAIT_PAGE, 30, true, false);
+    portrait.fingers = vec![Finger {
+        from: (300.0, 1400.0),
+        to: (320.0, 800.0),
+        radius: 30.0,
+        tone: 190.0,
+    }];
+    let frame = portrait.render();
+    analyzer.reset();
+    let start = std::time::Instant::now();
+    for i in 0..runs {
+        analyzer.analyze(&frame, i as u64);
+    }
+    let per_frame = start.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+    println!("analyze() 720x1280 portrait: {per_frame:.2} ms/frame");
     assert!(per_frame < 100.0);
 }
 

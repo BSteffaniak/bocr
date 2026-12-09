@@ -9,13 +9,15 @@
 )]
 
 use bcode_tesseract_ocr::leptonica;
-use bocr_vision_models::{FrameMetrics, GrayImage, PageSide, ProcessedPage, Quad};
+use bocr_vision_models::{FrameMetrics, GrayImage, PageSide, PixelRect, ProcessedPage, Quad};
 
 use crate::VisionError;
-use crate::analyzer::touches_border;
+use crate::analyzer::AnalyzerConfig;
+use crate::clip::text_clipped;
 use crate::detect::{detect_pages, to_pixels};
 use crate::imaging::{downscale, quad_size, warp_quad};
 use crate::metrics::region_metrics;
+use crate::occlusion::{OCCLUSION_WIDTH, find_occluders};
 
 /// Options for [`process_still`].
 // Each bool is an independent pipeline toggle that callers set directly (part of the crate
@@ -45,7 +47,8 @@ pub struct ProcessConfig {
     pub sauvola_factor: f32,
     /// Metrics are computed on a copy at most this tall, then scaled back (default 1600).
     pub metrics_max_height: u32,
-    /// Margin (fraction of the still) within which a quad counts as clipped (default 0.015).
+    /// Margin (fraction of the still) within which text counts as running off the still
+    /// (`metrics.clipped`, default 0.015).
     pub clip_margin: f32,
 }
 
@@ -94,14 +97,17 @@ pub fn process_still(
     } else {
         regions
     };
+    // Text clipping is judged at analysis resolution, like the live analyzer does.
+    let small = downscale(still, AnalyzerConfig::default().analysis_width);
     regions
         .iter()
-        .map(|(side, quad)| process_region(still, *side, quad, config))
+        .map(|(side, quad)| process_region(still, &small, *side, quad, config))
         .collect()
 }
 
 fn process_region(
     still: &GrayImage,
+    small: &GrayImage,
     side: PageSide,
     quad: &Quad,
     config: &ProcessConfig,
@@ -184,8 +190,10 @@ fn process_region(
         });
     }
 
+    let (occluded, occlusion) = occluded_rects(&gray);
     let mut metrics = page_metrics(&gray, config.metrics_max_height);
-    metrics.clipped = touches_border(quad, config.clip_margin);
+    metrics.occlusion = occlusion;
+    metrics.clipped = text_clipped(small, &to_pixels(quad, small), config.clip_margin);
     let estimated_ppi = (gray.height as f32 / config.page_height_inches.max(0.1)).round() as u32;
     Ok(ProcessedPage {
         side,
@@ -196,7 +204,7 @@ fn process_region(
         dewarped,
         estimated_ppi,
         metrics,
-        occluded: Vec::new(),
+        occluded,
     })
 }
 
@@ -222,6 +230,33 @@ fn step(
             image
         }
     }
+}
+
+/// Occluder boxes on `gray` and the fraction of the text block they hide, found on a copy
+/// [`OCCLUSION_WIDTH`] wide and scaled back.
+fn occluded_rects(gray: &GrayImage) -> (Vec<PixelRect>, f32) {
+    let small = downscale(gray, OCCLUSION_WIDTH);
+    let (sx, sy) = (
+        gray.width as f32 / small.width.max(1) as f32,
+        gray.height as f32 / small.height.max(1) as f32,
+    );
+    let occluders = find_occluders(&small);
+    log::debug!(
+        "vision.process.occluders boxes={} fraction={:.3}",
+        occluders.boxes.len(),
+        occluders.fraction
+    );
+    let rects = occluders
+        .boxes
+        .iter()
+        .map(|&(left, top, right, bottom)| PixelRect {
+            left: ((left as f32 * sx).floor() as u32).min(gray.width),
+            top: ((top as f32 * sy).floor() as u32).min(gray.height),
+            right: ((right as f32 * sx).ceil() as u32).min(gray.width),
+            bottom: ((bottom as f32 * sy).ceil() as u32).min(gray.height),
+        })
+        .collect();
+    (rects, occluders.fraction)
 }
 
 /// Region metrics on a copy at most `max_height` tall; text height scaled back to `gray` px.

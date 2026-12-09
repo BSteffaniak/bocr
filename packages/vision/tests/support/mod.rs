@@ -117,6 +117,8 @@ impl Layout {
 /// What is printed on a page quad.
 pub enum Content {
     Single(Layout),
+    /// An empty page.
+    Blank,
     /// Two pages side by side with gutter shading of the given depth (0..1).
     Spread(Layout, Layout, f32),
 }
@@ -126,6 +128,20 @@ pub struct Page {
     pub quad: [(f32, f32); 4],
     pub content: Content,
     pub paper: f32,
+    /// Spine shading along the left (`u = 0`) or right (`u = 1`) edge:
+    /// `(edge, depth 0..1, width as a fraction of the page width)`.
+    pub gutter: Option<(f32, f32, f32)>,
+}
+
+/// A finger lying on the scene: a capsule from `from` (usually outside the frame) to the tip
+/// `to`, with rounded shading and a darker contour.
+#[derive(Clone, Copy)]
+pub struct Finger {
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub radius: f32,
+    /// Skin tone along the finger's axis (lit skin can be close to the paper tone).
+    pub tone: f32,
 }
 
 pub struct Scene {
@@ -137,6 +153,7 @@ pub struct Scene {
     pub glare: Option<(f32, f32, f32)>,
     /// Dark ellipse `(cx, cy, rx, ry)`.
     pub occluder: Option<(f32, f32, f32, f32)>,
+    pub fingers: Vec<Finger>,
     pub blur: usize,
     pub noise: i32,
     /// Global brightness multiplier.
@@ -152,6 +169,7 @@ impl Scene {
             pages,
             glare: None,
             occluder: None,
+            fingers: Vec::new(),
             blur: 0,
             noise: 3,
             exposure: 1.0,
@@ -167,6 +185,9 @@ impl Scene {
         }
         if let Some((cx, cy, rx, ry)) = self.occluder {
             for_ellipse(w, h, cx, cy, rx, ry, |i, _| img[i] = 100.0);
+        }
+        for finger in &self.fingers {
+            draw_finger(&mut img, w, h, finger);
         }
         if let Some((cx, cy, r)) = self.glare {
             for_ellipse(w, h, cx, cy, r * 1.4, r * 1.4, |i, d| {
@@ -274,14 +295,47 @@ fn draw_page(img: &mut [f32], w: usize, h: usize, page: &Page) {
     }
 }
 
+fn draw_finger(img: &mut [f32], w: usize, h: usize, finger: &Finger) {
+    let (ax, ay) = finger.from;
+    let (bx, by) = finger.to;
+    let r = finger.radius;
+    let x0 = (ax.min(bx) - r).max(0.0) as usize;
+    let x1 = ((ax.max(bx) + r).ceil().max(0.0) as usize).min(w);
+    let y0 = (ay.min(by) - r).max(0.0) as usize;
+    let y1 = ((ay.max(by) + r).ceil().max(0.0) as usize).min(h);
+    let (dx, dy) = (bx - ax, by - ay);
+    let len2 = (dx * dx + dy * dy).max(1e-6);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (px, py) = (x as f32 + 0.5 - ax, y as f32 + 0.5 - ay);
+            let t = ((px * dx + py * dy) / len2).clamp(0.0, 1.0);
+            let d = (px - t * dx).hypot(py - t * dy) / r;
+            if d >= 1.0 {
+                continue;
+            }
+            // Rounded shading across the finger and a dark rim where it meets the page.
+            let mut tone = finger.tone * (1.0 - 0.18 * d * d);
+            if d > 0.88 {
+                tone *= 0.8;
+            }
+            img[y * w + x] = tone;
+        }
+    }
+}
+
 fn shade(page: &Page, u: f32, v: f32) -> f32 {
     let ink = 35.0;
+    let paper = page.gutter.map_or(page.paper, |(edge, depth, width)| {
+        let d = (u - edge) / width;
+        page.paper * (1.0 - depth * (-d * d).exp())
+    });
     match &page.content {
+        Content::Blank => paper,
         Content::Single(layout) => {
             if layout.ink(u, v) {
                 ink
             } else {
-                page.paper
+                paper
             }
         }
         Content::Spread(left, right, depth) => {
@@ -354,6 +408,7 @@ pub fn single_page(seed: u64, quad: [(f32, f32); 4], x_height: f32) -> Page {
         quad,
         content: Content::Single(Layout::new(seed, x_height, x_height * 2.1)),
         paper: 212.0,
+        gutter: None,
     }
 }
 
@@ -366,6 +421,52 @@ pub fn spread(seed: u64, quad: [(f32, f32); 4], x_height: f32) -> Page {
             0.35,
         ),
         paper: 212.0,
+        gutter: None,
+    }
+}
+
+/// Portrait preview frame size of a phone held upright.
+pub const PORTRAIT: (u32, u32) = (720, 1280);
+
+/// The framed page of a portrait shot (slight perspective), as in the recorded sessions.
+pub const PORTRAIT_PAGE: [(f32, f32); 4] = [
+    (130.0, 230.0),
+    (640.0, 240.0),
+    (660.0, 1020.0),
+    (110.0, 1010.0),
+];
+
+/// The page next to `main` on its left (`left = true`) or right, of the same size and sharing
+/// the gutter edge; both pages are shaded towards the spine.
+pub fn neighbour(main: &mut Page, seed: u64, left: bool, blank: bool, x_height: f32) -> Page {
+    let [tl, tr, br, bl] = main.quad;
+    let quad = if left {
+        let width = ((tr.0 - tl.0) + (br.0 - bl.0)) / 2.0;
+        [
+            (tl.0 - width, tl.1 + 8.0),
+            tl,
+            bl,
+            (bl.0 - width, bl.1 + 8.0),
+        ]
+    } else {
+        let width = ((tr.0 - tl.0) + (br.0 - bl.0)) / 2.0;
+        [
+            tr,
+            (tr.0 + width, tr.1 - 8.0),
+            (br.0 + width, br.1 - 8.0),
+            br,
+        ]
+    };
+    main.gutter = Some((if left { 0.0 } else { 1.0 }, 0.3, 0.06));
+    Page {
+        quad,
+        content: if blank {
+            Content::Blank
+        } else {
+            Content::Single(Layout::new(seed, x_height, x_height * 2.1))
+        },
+        paper: 208.0,
+        gutter: Some((if left { 1.0 } else { 0.0 }, 0.3, 0.06)),
     }
 }
 

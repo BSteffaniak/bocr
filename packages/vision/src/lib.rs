@@ -14,11 +14,14 @@
 //! All quads are normalized to the upright frame (see [`bocr_vision_models`]).
 
 mod analyzer;
+mod clip;
 mod codec;
 mod detect;
+mod gutter;
 mod imaging;
 mod metrics;
 mod motion;
+mod occlusion;
 mod process;
 
 pub use analyzer::{AnalyzerConfig, FrameAnalyzer, touches_border};
